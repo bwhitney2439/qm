@@ -3,6 +3,7 @@ import { parseRenderSandboxImage, RENDER_SANDBOX_TTL_SEC } from "./render-limits
 import type { LegacySandboxScopeDefaults } from "./sandbox-resource-upgrade.ts";
 import type { SandboxBackendName } from "./sandbox-routing.ts";
 import { parseScopeId } from "../types.ts";
+import type { AzureDiskImage } from "./azure-client.ts";
 import { numEnvStrict, optNum } from "../util/env.ts";
 import { trimTrailingSlashes } from "../util/text.ts";
 
@@ -165,7 +166,7 @@ interface AzureSandboxEnv {
   resourceGroup?: string;
   group?: string;
   region?: string;
-  image?: { name: string; isPublic: boolean };
+  image?: AzureDiskImage;
   memoryGib?: number;
   egressProxyUrl?: string;
   snapshotS3Bucket?: string;
@@ -189,9 +190,8 @@ function azureSandboxEnv(env: NodeJS.ProcessEnv): AzureSandboxEnv {
     .map(([key]) => key);
   if (missing.length) throw new Error(`AZURE_SANDBOX_GROUP requires ${missing.join(", ")}`);
   const image = required.AZURE_SANDBOX_IMAGE!;
-  const isPublic = image.startsWith(AZURE_PUBLIC_IMAGE);
-  const imageName = isPublic ? image.slice(AZURE_PUBLIC_IMAGE.length) : image;
-  if (!imageName) throw new Error(`AZURE_SANDBOX_IMAGE needs an image name after "${AZURE_PUBLIC_IMAGE}"`);
+  const publicName = image.startsWith(AZURE_PUBLIC_IMAGE) ? image.slice(AZURE_PUBLIC_IMAGE.length) : undefined;
+  if (publicName === "") throw new Error(`AZURE_SANDBOX_IMAGE needs an image name after "${AZURE_PUBLIC_IMAGE}"`);
   const memoryGib = numEnvStrict("AZURE_SANDBOX_MEMORY_GIB", env.AZURE_SANDBOX_MEMORY_GIB);
   if (memoryGib !== undefined && !AZURE_SANDBOX_MEMORY_GIB.includes(memoryGib))
     throw new Error(`AZURE_SANDBOX_MEMORY_GIB must be one of ${AZURE_SANDBOX_MEMORY_GIB.join(", ")}`);
@@ -200,7 +200,7 @@ function azureSandboxEnv(env: NodeJS.ProcessEnv): AzureSandboxEnv {
     resourceGroup: required.AZURE_SANDBOX_RESOURCE_GROUP!,
     group,
     region: required.AZURE_SANDBOX_REGION!,
-    image: { name: imageName, isPublic },
+    image: publicName ? { name: publicName, isPublic: true } : { id: image, isPublic: false },
     ...(memoryGib !== undefined ? { memoryGib } : {}),
     ...egressProxyFor(env, "azure"),
     ...(env.AZURE_SANDBOX_SNAPSHOT_S3_BUCKET ? { snapshotS3Bucket: env.AZURE_SANDBOX_SNAPSHOT_S3_BUCKET } : {}),

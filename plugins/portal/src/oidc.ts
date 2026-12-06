@@ -157,6 +157,12 @@ function envRefusal(rule: PrincipalRule, email: string, args: PrincipalArgs): st
   return null;
 }
 
+const isTrue = (value: unknown): boolean => value === true || value === "true";
+
+function entraDomainOwnerVerified(email: string, claims: Record<string, unknown>): boolean {
+  return isTrue(claims.xms_edov) && typeof claims.email === "string" && claims.email.trim().toLowerCase() === email;
+}
+
 export async function resolvePrincipal(
   rule: PrincipalRule,
   args: PrincipalArgs,
@@ -165,9 +171,9 @@ export async function resolvePrincipal(
   if (rule.claim === "sub" && !rule.requireCoreAdmission) return { sub: args.sub };
   const rawEmail = args.userinfo.email;
   if (typeof rawEmail !== "string" || !rawEmail.includes("@")) throw new Error("identity provider returned no email");
-  const verified = args.userinfo.email_verified;
-  if (verified !== true && verified !== "true") throw new Error("email is not verified by the identity provider");
   const email = rawEmail.trim().toLowerCase();
+  if (!isTrue(args.userinfo.email_verified) && !entraDomainOwnerVerified(email, args.claims))
+    throw new Error("email is not verified by the identity provider");
   const refusal = envRefusal(rule, email, args);
   if (refusal || rule.requireCoreAdmission) {
     const admission = await invited(email);

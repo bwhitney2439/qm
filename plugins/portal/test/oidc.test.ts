@@ -213,6 +213,15 @@ test("resolvePrincipal claim=email rejects missing or unverified emails", async 
   );
 });
 
+test("resolvePrincipal accepts Entra's domain-owner-verified flag only for the email it signed", async () => {
+  const rule = { claim: "email" as const, allowedEmailDomain: "example.com" };
+  const entra = (claims: Record<string, unknown>) =>
+    resolvePrincipal(rule, { sub: "e-1", claims, userinfo: { email: "Ann@Example.com" } });
+  assert.deepEqual(await entra({ email: "ann@example.com", xms_edov: true }), { sub: "ann@example.com" });
+  await assert.rejects(entra({ email: "ann@example.com", xms_edov: false }), /not verified/);
+  await assert.rejects(entra({ email: "other@example.com", xms_edov: true }), /not verified/);
+});
+
 test("resolvePrincipal allowedEmailDomain gates the email suffix and the hd claim", async () => {
   const rule = { claim: "email" as const, allowedEmailDomain: "example.com" };
   const ok = await resolvePrincipal(rule, {

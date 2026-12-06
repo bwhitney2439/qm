@@ -7,7 +7,8 @@ const CONTROL_TIMEOUT_MS = 60_000;
 const EXEC_GRACE_MS = 30_000;
 const DEFAULT_MEMORY_GIB = 2;
 
-export type AzureSandboxSource = { diskImage: { name: string; isPublic: boolean } } | { snapshot: { id: string } };
+export type AzureDiskImage = { name: string; isPublic: true } | { id: string; isPublic: false };
+export type AzureSandboxSource = { diskImage: AzureDiskImage } | { snapshot: { id: string } };
 
 export interface AzureSandboxInfo {
   id: string;

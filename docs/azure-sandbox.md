@@ -155,15 +155,15 @@ New settings, all on core. There is no secret: the client gets a token from
 `DefaultAzureCredential` (managed identity on Azure, `az login` locally). The identity
 needs the "Container Apps SandboxGroup Data Owner" role on the group.
 
-| Variable                                                                                | Meaning                                                                                |
-| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `SANDBOX_BACKEND=azure`                                                                 | Make `azure` the default for new computers                                             |
-| `AZURE_SANDBOX_GROUP`                                                                   | Turns the backend on. Without it, the other `AZURE_SANDBOX_*` settings are ignored     |
-| `AZURE_SANDBOX_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`, `AZURE_SANDBOX_REGION` | Where the group is. Required when the group is set                                     |
-| `AZURE_SANDBOX_IMAGE`                                                                   | Disk image name in the group. `public:ubuntu` names a Microsoft public image. Required |
-| `AZURE_SANDBOX_MEMORY_GIB`                                                              | Optional size for new computers: 1, 2, 4, 8, 16 or 32. CPU is half a core per GiB      |
-| `AZURE_SANDBOX_SNAPSHOT_S3_BUCKET`                                                      | Optional bucket for portable home tars (Blob through the shim)                         |
-| `AZURE_SANDBOX_SNAPSHOT_INTERVAL_SEC`                                                   | Optional. Least time between provider snapshots of one computer. Default 300           |
+| Variable                                                                                | Meaning                                                                              |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `SANDBOX_BACKEND=azure`                                                                 | Make `azure` the default for new computers                                           |
+| `AZURE_SANDBOX_GROUP`                                                                   | Turns the backend on. Without it, the other `AZURE_SANDBOX_*` settings are ignored   |
+| `AZURE_SANDBOX_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`, `AZURE_SANDBOX_REGION` | Where the group is. Required when the group is set                                   |
+| `AZURE_SANDBOX_IMAGE`                                                                   | Disk image id in the group. `public:ubuntu` names a Microsoft public image. Required |
+| `AZURE_SANDBOX_MEMORY_GIB`                                                              | Optional size for new computers: 1, 2, 4, 8, 16 or 32. CPU is half a core per GiB    |
+| `AZURE_SANDBOX_SNAPSHOT_S3_BUCKET`                                                      | Optional bucket for portable home tars (Blob through the shim)                       |
+| `AZURE_SANDBOX_SNAPSHOT_INTERVAL_SEC`                                                   | Optional. Least time between provider snapshots of one computer. Default 300         |
 
 `EGRESS_PROXY_URL` (or its `azure` form) keeps its meaning: with it set, a computer is
 created with an egress policy that denies all hosts except the proxy host.

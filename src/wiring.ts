@@ -791,6 +791,8 @@ export function buildApp(
 
   const s3 = config.s3Endpoint ? s3Client(config.s3Region, { endpoint: config.s3Endpoint }) : undefined;
   const s3Override = s3 ? { _client: s3 } : {};
+  const homeSnapshotStore = (bucket: string, prefix: string) =>
+    createS3SnapshotStore({ bucket, prefix, ...(s3 ? { s3 } : {}) });
   const blobTransfer: BlobTransferStore =
     config.transferStore === "s3" && config.s3Bucket
       ? createS3BlobTransferStore({
@@ -884,9 +886,7 @@ export function buildApp(
       ...sprites,
       initializationStore: artifactMap<StoredSprite>("sprites_initialization"),
       advisoryLock,
-      ...(snapshotS3Bucket
-        ? { snapshots: createS3SnapshotStore({ bucket: snapshotS3Bucket, prefix: "sprites-home" }) }
-        : {}),
+      ...(snapshotS3Bucket ? { snapshots: homeSnapshotStore(snapshotS3Bucket, "sprites-home") } : {}),
       blobTransfer,
       extraTools: deploymentLayer.advertisedTools,
       credentialPaths: deploymentLayer.credentialPaths,
@@ -910,9 +910,7 @@ export function buildApp(
       ...controlPlaneOpts(config),
       store: smolmachinesBodies,
       advisoryLock,
-      ...(snapshotS3Bucket
-        ? { snapshots: createS3SnapshotStore({ bucket: snapshotS3Bucket, prefix: "smolmachines-home" }) }
-        : {}),
+      ...(snapshotS3Bucket ? { snapshots: homeSnapshotStore(snapshotS3Bucket, "smolmachines-home") } : {}),
       onError: sandboxOnError,
     });
   };
@@ -983,9 +981,7 @@ export function buildApp(
       blobTransfer,
       ...controlPlaneOpts(config),
       store: e2bBodies,
-      ...(e2b.snapshotS3Bucket
-        ? { snapshots: createS3SnapshotStore({ bucket: e2b.snapshotS3Bucket, prefix: "e2b-home" }) }
-        : {}),
+      ...(e2b.snapshotS3Bucket ? { snapshots: homeSnapshotStore(e2b.snapshotS3Bucket, "e2b-home") } : {}),
       onError: sandboxOnError,
     });
   };
@@ -1016,7 +1012,7 @@ export function buildApp(
       store: managedAgentsBodies,
       ...(managedAgents.snapshotS3Bucket
         ? {
-            snapshots: createS3SnapshotStore({ bucket: managedAgents.snapshotS3Bucket, prefix: "managed-agents-home" }),
+            snapshots: homeSnapshotStore(managedAgents.snapshotS3Bucket, "managed-agents-home"),
           }
         : {}),
       onError: sandboxOnError,
@@ -1064,9 +1060,7 @@ export function buildApp(
       blobTransfer,
       ...controlPlaneOpts(config),
       store: modalBodies,
-      ...(modal.snapshotS3Bucket
-        ? { snapshots: createS3SnapshotStore({ bucket: modal.snapshotS3Bucket, prefix: "modal-home" }) }
-        : {}),
+      ...(modal.snapshotS3Bucket ? { snapshots: homeSnapshotStore(modal.snapshotS3Bucket, "modal-home") } : {}),
       onError: sandboxOnError,
     });
   };
@@ -1191,9 +1185,7 @@ export function buildApp(
       keepWarmSec: Math.ceil(config.backgroundJobTtlMaxMs / 1000),
       ...(azure.egressProxyUrl ? { egressProxyUrl: azure.egressProxyUrl } : {}),
       ...(azure.snapshotIntervalSec !== undefined ? { snapshotIntervalMs: azure.snapshotIntervalSec * 1000 } : {}),
-      ...(azure.snapshotS3Bucket
-        ? { snapshots: createS3SnapshotStore({ bucket: azure.snapshotS3Bucket, prefix: "azure-home" }) }
-        : {}),
+      ...(azure.snapshotS3Bucket ? { snapshots: homeSnapshotStore(azure.snapshotS3Bucket, "azure-home") } : {}),
       store: artifactMap<StoredAzureSandbox>("azure_sandbox_bodies"),
       advisoryLock,
       extraTools: deploymentLayer.advertisedTools,

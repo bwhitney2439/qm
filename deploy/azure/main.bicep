@@ -7,18 +7,27 @@ param publicWebUrl string
 param orgId string
 param entraTenantId string
 param entraClientId string
+param allowedEmailDomain string
 param postgresAdminLogin string = 'qmadmin'
 @secure()
 param postgresAdminPassword string
 param postgresVersion string = '17'
-param sandboxBackend string = 'sprites'
+@allowed(['azure', 'sprites'])
+param sandboxBackend string = 'azure'
+param azureSandboxImage string = 'public:ubuntu'
+param deployApps bool = true
+param deployerObjectId string = ''
+param registryName string = take('${prefix}acr${uniqueString(resourceGroup().id)}', 50)
 param s3proxyImage string = 'docker.io/andrewgaul/s3proxy:latest'
 
 var suffix = uniqueString(resourceGroup().id)
 var bucket = 'qm-data'
 var entraAuthority = '${az.environment().authentication.loginEndpoint}${entraTenantId}'
 var keyVaultSecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
-var coreSecretNames = [
+var keyVaultSecretsOfficer = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
+var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var useAzureSandbox = sandboxBackend == 'azure'
+var sharedSecretNames = [
   'database-url'
   'core-signing-secret'
   'deployment-control-secret'
@@ -29,10 +38,24 @@ var coreSecretNames = [
   'skill-signing-secret'
   'oidc-client-secret'
   'anthropic-api-key'
-  'sprites-token'
   's3-access-key-id'
   's3-secret-access-key'
 ]
+var coreSecretNames = useAzureSandbox ? sharedSecretNames : concat(sharedSecretNames, ['sprites-token'])
+var backendEnv = useAzureSandbox
+  ? [
+      { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+      { name: 'AZURE_SANDBOX_SUBSCRIPTION_ID', value: subscription().subscriptionId }
+      { name: 'AZURE_SANDBOX_RESOURCE_GROUP', value: resourceGroup().name }
+      { name: 'AZURE_SANDBOX_GROUP', value: '${prefix}-sandboxes' }
+      { name: 'AZURE_SANDBOX_REGION', value: location }
+      { name: 'AZURE_SANDBOX_IMAGE', value: azureSandboxImage }
+      { name: 'AZURE_SANDBOX_SNAPSHOT_S3_BUCKET', value: bucket }
+    ]
+  : [
+      { name: 'SPRITES_SNAPSHOT_S3_BUCKET', value: bucket }
+      { name: 'SPRITES_TOKEN', secretRef: 'sprites-token' }
+    ]
 
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: '${prefix}-logs-${suffix}'
@@ -70,6 +93,44 @@ resource vaultReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+resource vaultWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(deployerObjectId)) {
+  name: guid(vault.id, deployerObjectId, keyVaultSecretsOfficer)
+  scope: vault
+  properties: {
+    principalId: deployerObjectId
+    principalType: 'User'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsOfficer)
+  }
+}
+
+resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+  name: registryName
+  location: location
+  sku: { name: 'Basic' }
+  properties: { adminUserEnabled: false }
+}
+
+resource registryPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(registry.id, identity.id, acrPull)
+  scope: registry
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+  }
+}
+
+module sandboxGroup 'sandbox-group.bicep' = if (useAzureSandbox) {
+  name: 'sandbox-group'
+  params: {
+    name: '${prefix}-sandboxes'
+    location: location
+    identityId: identity.id
+    identityPrincipalId: identity.properties.principalId
+    deployerObjectId: deployerObjectId
+  }
+}
+
 resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
   name: '${prefix}-pg-${suffix}'
   location: location
@@ -97,12 +158,14 @@ resource postgresExtensions 'Microsoft.DBforPostgreSQL/flexibleServers/configura
 resource postgresAzureAccess 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = {
   parent: postgres
   name: 'allow-azure-services'
+  dependsOn: [postgresExtensions]
   properties: { startIpAddress: '0.0.0.0', endIpAddress: '0.0.0.0' }
 }
 
 resource database 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2024-08-01' = {
   parent: postgres
   name: 'qm'
+  dependsOn: [postgresAzureAccess]
 }
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
@@ -141,7 +204,7 @@ resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-resource s3proxy 'Microsoft.App/containerApps@2024-03-01' = {
+resource s3proxy 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
   name: '${prefix}-s3'
   location: location
   identity: {
@@ -186,14 +249,14 @@ resource s3proxy 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-resource core 'Microsoft.App/containerApps@2024-03-01' = {
+resource core 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
   name: '${prefix}-core'
   location: location
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: { '${identity.id}': {} }
   }
-  dependsOn: [vaultReader, postgresExtensions, database, container]
+  dependsOn: [vaultReader, registryPull, sandboxGroup, postgresExtensions, database, container]
   properties: {
     managedEnvironmentId: environment.id
     configuration: {
@@ -204,6 +267,7 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
         transport: 'auto'
         allowInsecure: false
       }
+      registries: [{ server: registry.properties.loginServer, identity: identity.id }]
       secrets: [for name in coreSecretNames: {
         name: name
         keyVaultUrl: '${vault.properties.vaultUri}secrets/${name}'
@@ -216,7 +280,7 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'core'
           image: coreImage
           resources: { cpu: json('2'), memory: '4Gi' }
-          env: [
+          env: concat(backendEnv, [
             { name: 'PORT', value: '8080' }
             { name: 'PUBLIC_PORT', value: '8000' }
             { name: 'NODE_ENV', value: 'production' }
@@ -225,13 +289,14 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'PUBLIC_WEB_URL', value: publicWebUrl }
             { name: 'REQUIRE_SIGNED_PORTAL_IDENTITY', value: '1' }
             { name: 'SANDBOX_BACKEND', value: sandboxBackend }
+            { name: 'MODEL_PROVIDER', value: 'anthropic' }
             { name: 'SECURITY_SCREEN', value: 'off' }
             { name: 'SNAPSHOT_STORE', value: 's3' }
             { name: 'TRANSFER_STORE', value: 's3' }
             { name: 'S3_BUCKET', value: bucket }
             { name: 'S3_REGION', value: 'us-east-1' }
+            { name: 'AWS_REGION', value: 'us-east-1' }
             { name: 'AWS_ENDPOINT_URL_S3', value: 'https://${s3proxy.properties.configuration.ingress.fqdn}' }
-            { name: 'SPRITES_SNAPSHOT_S3_BUCKET', value: bucket }
             { name: 'OIDC_ISSUER', value: '${entraAuthority}/v2.0' }
             { name: 'OIDC_AUTH_ENDPOINT', value: '${entraAuthority}/oauth2/v2.0/authorize' }
             { name: 'OIDC_TOKEN_ENDPOINT', value: '${entraAuthority}/oauth2/v2.0/token' }
@@ -239,7 +304,8 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'OIDC_JWKS_URI', value: '${entraAuthority}/discovery/v2.0/keys' }
             { name: 'OIDC_CLIENT_ID', value: entraClientId }
             { name: 'OIDC_SCOPES', value: 'openid profile email' }
-            { name: 'OIDC_PRINCIPAL_CLAIM', value: 'sub' }
+            { name: 'OIDC_PRINCIPAL_CLAIM', value: 'email' }
+            { name: 'OIDC_ALLOWED_EMAIL_DOMAIN', value: allowedEmailDomain }
             { name: 'DATABASE_URL', secretRef: 'database-url' }
             { name: 'CORE_SIGNING_SECRET', secretRef: 'core-signing-secret' }
             { name: 'DEPLOYMENT_CONTROL_SECRET', secretRef: 'deployment-control-secret' }
@@ -250,10 +316,9 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'SKILL_SIGNING_SECRET', secretRef: 'skill-signing-secret' }
             { name: 'OIDC_CLIENT_SECRET', secretRef: 'oidc-client-secret' }
             { name: 'ANTHROPIC_API_KEY', secretRef: 'anthropic-api-key' }
-            { name: 'SPRITES_TOKEN', secretRef: 'sprites-token' }
             { name: 'AWS_ACCESS_KEY_ID', secretRef: 's3-access-key-id' }
             { name: 'AWS_SECRET_ACCESS_KEY', secretRef: 's3-secret-access-key' }
-          ]
+          ])
           probes: [
             {
               type: 'Liveness'
@@ -283,9 +348,12 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-output coreUrl string = 'https://${core.properties.configuration.ingress.fqdn}'
+output coreUrl string = 'https://${prefix}-core.${environment.properties.defaultDomain}'
 output oidcRedirectHint string = '${publicWebUrl}/auth/callback'
-output s3Endpoint string = 'https://${s3proxy.properties.configuration.ingress.fqdn}'
+output s3Endpoint string = deployApps ? 'https://${s3proxy.properties.configuration.ingress.fqdn}' : ''
 output postgresHost string = postgres.properties.fullyQualifiedDomainName
 output keyVaultName string = vault.name
 output storageAccountName string = storage.name
+output registryLoginServer string = registry.properties.loginServer
+output identityResourceId string = identity.id
+output sandboxGroupName string = useAzureSandbox ? '${prefix}-sandboxes' : ''

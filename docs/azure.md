@@ -1,20 +1,20 @@
 # QM on Microsoft Azure (design spike)
 
-Status: design spike on the `azure-spike` branch. Nothing here has run on a live Azure
-subscription yet. Facts about Azure are from Microsoft Learn as of December 2026; items
-marked **check** need a test on a real subscription before a pilot depends on them.
+Status: the whole stack ran on a live Azure subscription on 6 December 2026, with agent
+computers on ACA Sandboxes (see "Full rollout test"). Facts about Azure are from
+Microsoft Learn as of December 2026; items marked **check** still need a test.
 
 ## Summary
 
-| Piece              | Azure service                                                        | Code change                       | Effort    |
-| ------------------ | -------------------------------------------------------------------- | --------------------------------- | --------- |
-| Core               | Azure Container Apps (ACA), one app, two ports                       | None                              | 1–2 days  |
-| Database           | Azure Database for PostgreSQL Flexible Server + pgvector             | None (check one REVOKE)           | 0.5 day   |
-| Object storage     | Blob Storage behind an S3 shim (s3proxy on ACA)                      | None                              | 1 day     |
-| Secrets            | Key Vault, referenced by ACA through a managed identity              | None                              | 0.5 day   |
-| Sign-in            | Entra ID through the existing generic OIDC settings                  | None for `sub`; small for `email` | 0.5 day   |
-| Agent computers    | Keep Sprites or E2B first; later an `azure` backend on ACA Sandboxes | New backend, ~600–900 lines       | 2–3 weeks |
-| Published web apps | Off (as today); later an ACA deploy provider                         | New provider                      | 1–2 weeks |
+| Piece              | Azure service                                             | Code change                    | Effort    |
+| ------------------ | --------------------------------------------------------- | ------------------------------ | --------- |
+| Core               | Azure Container Apps (ACA), one app, two ports            | None                           | 1–2 days  |
+| Database           | Azure Database for PostgreSQL Flexible Server + pgvector  | None (check one REVOKE)        | 0.5 day   |
+| Object storage     | Blob Storage behind an S3 shim (s3proxy on ACA)           | None                           | 1 day     |
+| Secrets            | Key Vault, referenced by ACA through a managed identity   | None                           | 0.5 day   |
+| Sign-in            | Entra ID through the existing generic OIDC settings       | Small (done): trust `xms_edov` | 0.5 day   |
+| Agent computers    | `azure` backend on ACA Sandboxes (see `azure-sandbox.md`) | New backend (done, ~800 lines) | 2–3 weeks |
+| Published web apps | Off (as today); later an ACA deploy provider              | New provider                   | 1–2 weeks |
 
 Recommended first slice: core, Postgres, Blob and Key Vault on Azure, with sign-in by
 Entra ID, and agent computers still on Sprites (or E2B). This needs no QM code change.
@@ -186,18 +186,68 @@ is a procurement question more than a code question.
    and merge upstream often (`update-qm`). The repository guide suggests a private
    standalone repository for an organization's fork.
 
-## First slice: steps
+## Deploy: steps
 
-1. Build and push the core image to Azure Container Registry (or use the published
-   image).
-2. Create the Entra ID app registration. Note the tenant ID, client ID and secret.
-3. Deploy the template:
-   `az deployment group create -g <rg> -f deploy/azure/main.bicep -p coreImage=… publicWebUrl=… orgId=… entraTenantId=… entraClientId=… postgresAdminPassword=…`
-4. Put the secrets in Key Vault (names in the template), including `database-url`
-   (`postgres://qmadmin:<password>@<postgresHost>:5432/qm?sslmode=require`) and the s3proxy
-   key pair.
-5. Restart the core revision. Check `/healthz`, sign in with Entra ID, run one chat
-   turn, upload one file (tests the shim), and run one command on a Sprite.
+The template deploys in two passes, because both container apps read secrets from Key
+Vault when they start.
 
-Cost for the slice is mostly the Postgres server, two always-on container apps and
-Log Analytics. Estimate it with the Azure pricing calculator before step 3.
+1. Register the resource providers once: `Microsoft.App`, `Microsoft.ContainerRegistry`,
+   `Microsoft.DBforPostgreSQL`, `Microsoft.KeyVault`, `Microsoft.Storage`,
+   `Microsoft.OperationalInsights`, `Microsoft.ManagedIdentity`.
+2. Create the Entra ID app registration (single tenant). Add the optional ID-token claims
+   `email` and `xms_edov`. Note the tenant ID and client ID.
+3. Pass 1, everything except the apps:
+   `az deployment group create -g <rg> -f deploy/azure/main.bicep -p deployApps=false coreImage=unused publicWebUrl=https://placeholder.invalid orgId=… entraTenantId=… entraClientId=… allowedEmailDomain=… postgresAdminPassword=… deployerObjectId=<your object id>`
+   It outputs `coreUrl` and the registry. Set the app's redirect URI to `<coreUrl>/auth/callback`.
+4. Build and push `deploy/core/Dockerfile` and `deploy/e2b/e2b.Dockerfile` for
+   `linux/amd64` to the registry (`az acr build`, or `docker buildx` where ACR Tasks are
+   blocked).
+5. Import the agent image into the sandbox group: `POST /diskimages` with
+   `source: {kind: "registry", imageUrl, authentication: {identity: {type: "UserAssigned", identityResourceId}}}`
+   (`deploy/azure/sandbox-api.sh`). Note the returned `id`.
+6. Put the secrets in Key Vault: `database-url`
+   (`postgres://qmadmin:<password>@<postgresHost>:5432/qm?sslmode=require`), the s3proxy key
+   pair, `oidc-client-secret`, `anthropic-api-key`, and the signing secrets (each
+   `openssl rand -hex 32`).
+7. Pass 2: the same command with `deployApps=true`, `coreImage=<registry>/qm-core:<tag>`,
+   `publicWebUrl=<coreUrl>` and `azureSandboxImage=<disk image id>`.
+8. Check `/healthz`, sign in, and run one command on the agent computer.
+
+## Full rollout test (6 December 2026)
+
+Run on a personal Free Trial subscription in UK South, with the template above, the
+`azure` sandbox backend, our own agent image, and an Anthropic API key. Cost: a few
+dollars. **Result: it works.** A user signed in with Entra ID, an agent turn ran a command
+on an ACA Sandboxes computer made from our image, QM snapshotted and stopped it after the
+turn, and the next turn woke it with the file kept.
+
+Found and fixed during the run:
+
+| Problem                                                                                         | Fix                                                                          |
+| ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Production QM refuses to start without an email allow-list, and Entra sends no `email_verified` | QM trusts Entra's `xms_edov` claim for the email in the same signed ID token |
+| A custom disk image is referenced by its `id`, not its name                                     | `AZURE_SANDBOX_IMAGE` takes the disk image id                                |
+| ARM pre-check refuses a sandbox group with no `properties` block                                | `properties: {}`, in a module so the identity exists first                   |
+| Home snapshot stores ignored `AWS_ENDPOINT_URL_S3` path style, so TLS failed through s3proxy    | All six stores use the shared, configured S3 client (every provider)         |
+| The S3 SDK needs `AWS_REGION` even with a custom endpoint                                       | Set in the template                                                          |
+| Postgres refused two configuration writes at once                                               | The template orders them                                                     |
+| Wrong AcrPull role id                                                                           | Fixed in the template                                                        |
+
+What a work subscription may differ on:
+
+- Free Trial blocks ACR Tasks (`az acr build`), so the images were built locally.
+- Resource providers must be registered, which may need an admin.
+- Azure Policy may forbid public endpoints (Postgres, s3proxy, core) or require private
+  networking. This test used public endpoints.
+- The app registration may need admin consent, and "Assignment required" should be on.
+- `OIDC_ALLOWED_EMAIL_DOMAIN` must be a domain the tenant has verified, or `xms_edov` is false.
+
+Still open:
+
+- An imported disk image auto-deletes after 30 days by default. Set its lifecycle before a pilot.
+- A computer whose first start fails stays running until Azure's idle stop. QM has no
+  sweep for the `azure` backend yet, so these leak until it is built.
+- No egress proxy: sandboxes ran with open egress.
+- File upload through s3proxy (presigned multipart) was not tested. s3proxy does not
+  support bucket lifecycle rules; QM falls back to its sweep.
+- The Postgres `REVOKE` risk did not show: migrations ran.
