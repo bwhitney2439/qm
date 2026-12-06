@@ -227,7 +227,7 @@ test("on a shared host, an email no workspace admits gets the no-workspace page 
     assert.match(html, /Signed in as<\/strong>moved@company\.test/);
     shared = false;
     const single = await callback();
-    assert.equal(single.status, 400);
+    assert.equal(single.status, 403);
     assert.match(await single.text(), /account is not permitted/);
   } finally {
     admitted = true;

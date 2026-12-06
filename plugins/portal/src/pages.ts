@@ -81,6 +81,18 @@ export function noWorkspaceHtml(email: string | null): string {
   });
 }
 
+export function accessRefusedHtml(detail: string): string {
+  return cardPage({
+    title: "Not allowed",
+    heading: "This account can't sign in here",
+    msg: `Your sign-in worked, but this account isn't allowed into ${brandLabel()}.`,
+    icon: LOCK_ICON,
+    extra: `<p class="reason"><strong>Details</strong>${escapeHtml(detail)}</p>`,
+    actions: `<a class="btn ghost workspace" href="/auth/login">Sign in with a different account</a>`,
+    help: "If you expected access, ask your admin to allow this account.",
+  });
+}
+
 export function signInErrorHtml(
   detail: string,
   retryPath: "/auth/login" | "/auth/trusted/login" = "/auth/login",

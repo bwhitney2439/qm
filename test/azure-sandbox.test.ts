@@ -103,7 +103,7 @@ function fakeClient(): AzureSandboxClient {
   };
 }
 
-function make(): Sandbox {
+function make(extra: Partial<Parameters<typeof createAzureSandbox>[0]> = {}): Sandbox {
   return createAzureSandbox({
     client: fakeClient(),
     image: { diskImage: { name: "ubuntu", isPublic: true } },
@@ -112,6 +112,7 @@ function make(): Sandbox {
     snapshotIntervalMs: 0,
     store: testMap(),
     advisoryLock: testAdvisoryLock(),
+    ...extra,
   });
 }
 
@@ -183,4 +184,24 @@ test("status reports a stopped computer as paused with its snapshot, and retire 
   assert.equal(boxes.size, 0);
   assert.equal(snapshots.size, 0);
   assert.equal((await sandbox.computerStatus!(scope)).provisioned, false);
+});
+
+test("the sweep deletes the Azure computer a failed start left behind, and a later start still works", async () => {
+  let fail = true;
+  const snapshots = {
+    async open() {
+      if (fail) throw new Error("Region is missing");
+      return null;
+    },
+    put: async () => {},
+    createUpload: () => Promise.reject(new Error("unused")),
+  };
+  const sandbox = make({ snapshots });
+  await assert.rejects(sandbox.provision(scope), /Region is missing/);
+  assert.equal(boxes.size, 1);
+  assert.deepEqual(await sandbox.reapDeepIdle!(0), { reaped: 1 });
+  assert.equal(boxes.size, 0);
+  fail = false;
+  await sandbox.provision(scope);
+  assert.equal(boxes.size, 1);
 });

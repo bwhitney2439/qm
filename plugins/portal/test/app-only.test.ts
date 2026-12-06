@@ -132,7 +132,8 @@ test("OIDC callback seals core app-only authority; ordinary admission stays ordi
   }
   admission = { allowed: false };
   const denied = await signIn(appCookie());
-  assert.equal(denied.status, 400);
+  assert.equal(denied.status, 403);
+  assert.match(await denied.text(), /this account isn&#39;t allowed|this account isn't allowed/);
   assert.equal(
     denied.headers.getSetCookie().some((c) => c.startsWith("portal_session=")),
     false,

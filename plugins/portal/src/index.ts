@@ -25,6 +25,7 @@ import {
   LOCK_ICON,
   OTHER_WORKSPACE,
   noWorkspaceHtml,
+  accessRefusedHtml,
   notConfiguredHtml,
   serveCardScene,
   setCardBrandSource,
@@ -1666,7 +1667,7 @@ async function finishSignIn(
         : false;
       if (shared) return sendHtml(res, 403, noWorkspaceHtml(email));
     }
-    return sendHtml(res, 400, signInErrorHtml(errMessage(e, "sign-in failed")));
+    return sendHtml(res, 403, accessRefusedHtml(errMessage(e, "sign-in refused")));
   }
   if (!principal.appOnly) await signedInNames.record(principal.sub, name, tenant);
   setAuthenticatedSession(res, principal.sub, name, principal.appOnly, tenant);

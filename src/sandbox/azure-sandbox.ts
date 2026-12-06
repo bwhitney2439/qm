@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DurableMap } from "../persistence/durable-map.ts";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { sleep } from "../util/async.ts";
+import { claimThenBind } from "../tenants/claim.ts";
 import { errMessage, swallow } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
@@ -104,8 +105,9 @@ export function createAzureSandbox(opts: AzureSandboxOptions): Sandbox {
   const ensured = new Set<string>();
   const sandboxIds = new Map<string, string>();
 
+  const lifecycleKey = (name: string): string => `azure-lifecycle:${name}`;
   const withLifecycle = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
-    advisoryLock.withLock(`azure-lifecycle:${name}`, fn);
+    advisoryLock.withLock(lifecycleKey(name), fn);
 
   const reportError = (category: string, code: string, message: string, scopeLabel?: string): void => {
     try {
@@ -496,6 +498,27 @@ export function createAzureSandbox(opts: AzureSandboxOptions): Sandbox {
           );
         }),
       );
+    },
+
+    async reapDeepIdle(): Promise<{ reaped: number }> {
+      let reaped = 0;
+      await claimThenBind(store.claimTenants, async () => {
+        for (const [name, listed] of await store.entries())
+          if (listed.pending && listed.sandboxId)
+            await advisoryLock
+              .tryWithLock(lifecycleKey(name), async () => {
+                const { sandboxId, ...rest } = (await store.get(name)) ?? {};
+                if (!rest.pending || !sandboxId) return;
+                await client.remove(sandboxId);
+                sandboxIds.delete(name);
+                await store.put(name, rest);
+                reaped++;
+              })
+              .catch((e) =>
+                reportError("sandbox_reap", "failed_start_reap_failed", errMessage(e), base.scopeFor(name)),
+              );
+      });
+      return { reaped };
     },
 
     async teardown(handle: SandboxHandle, tdOpts?: TeardownOptions): Promise<void> {
