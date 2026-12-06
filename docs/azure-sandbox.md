@@ -1,6 +1,6 @@
 # Replacing Sprites with an Azure agent computer (design)
 
-Status: phase 0 probes done (see "Probe results"). Phase 1 backend built and tested against a fake client (see "Code (phase 1)"); not yet run against a real sandbox group. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
+Status: phase 0 probes done (see "Probe results"). Phase 1 backend built, tested against a fake client, and run once against a real sandbox group (see "Live run"). Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
 `@azure/containerapps-sandbox` npm package, as of December 2026. Items marked
 **probe** must be tested on a real subscription before we build on them.
 
@@ -193,6 +193,27 @@ How it works:
   newest snapshot, with the egress policy passed again (probe 7).
 - **Restart.** Stop and resume. If that fails, QM re-creates from the newest snapshot.
   A restart with `memory_gib` is refused: Azure cannot resize a computer made from a snapshot.
+
+### Live run (6 December 2026)
+
+The backend code ran against a real sandbox group in UK South, from a local script with
+an `az login` token and Microsoft's public `ubuntu` image. All steps passed in 33 s:
+
+- Create: cold start in about 4 s, including the Postgres record and lock.
+- Run: exit code, stdout and stderr came back. 2 MB of output was cut to 1 MB with the
+  notice, and the command was not killed.
+- Egress: with the proxy host set to `example.com`, that host returned 200 and another
+  host 403. After a restore from snapshot, the other host still returned 403.
+- Teardown: one snapshot, then the computer was Stopped. The next provision woke the same
+  computer, with the file kept.
+- A stop outside QM: the next command woke the computer and ran.
+- A delete outside QM: the next provision made a new computer from the newest snapshot,
+  with the file kept.
+- `destroyScope`: the computer and its snapshots were deleted. `DELETE /sandboxes/{id}`
+  (204, then 404) and `DELETE /snapshots/{id}` both work.
+
+The run found one bug, now fixed: Azure requires `resources` when it creates from a disk
+image, so the client now sends a default of 2 GiB (1 CPU) when no size is set.
 
 Not built yet: the disk-image import at boot, the maintenance sweep for deep-idle
 computers, the Bicep for the group, and a live smoke test.

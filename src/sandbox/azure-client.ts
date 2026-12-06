@@ -5,6 +5,7 @@ const AZURE_SANDBOX_API_VERSION = "2026-09-01-preview";
 const DATA_PLANE_SCOPE = "https://management.azuredevcompute.io/.default";
 const CONTROL_TIMEOUT_MS = 60_000;
 const EXEC_GRACE_MS = 30_000;
+const DEFAULT_MEMORY_GIB = 2;
 
 export type AzureSandboxSource = { diskImage: { name: string; isPublic: boolean } } | { snapshot: { id: string } };
 
@@ -123,9 +124,13 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
     let code: string | undefined;
     let detail = text.slice(0, 300);
     try {
-      const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+      const parsed = JSON.parse(text) as {
+        error?: { code?: string; message?: string; details?: { message?: string }[] };
+      };
       code = parsed.error?.code;
-      detail = parsed.error?.message ?? detail;
+      detail =
+        [parsed.error?.message, ...(parsed.error?.details ?? []).map((d) => d.message)].filter(Boolean).join(" ") ||
+        detail;
     } catch {
       code = undefined;
     }
@@ -144,6 +149,8 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
     }
     await fail(what, res);
   }
+
+  const resourcesFor = (memoryGib: number) => ({ cpu: `${memoryGib * 500}m`, memory: `${memoryGib * 1024}Mi` });
 
   const egressPolicy = (hosts: readonly string[]) => ({
     defaultAction: "Deny",
@@ -164,9 +171,7 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
           autoSuspendPolicy: { enabled: true, interval: request.suspendAfterIdleSec, mode: "Memory" },
           autoDeletePolicy: { enabled: false },
         },
-        ...(request.memoryGib && !fromSnapshot
-          ? { resources: { cpu: `${request.memoryGib * 500}m`, memory: `${request.memoryGib * 1024}Mi` } }
-          : {}),
+        ...(fromSnapshot ? {} : { resources: resourcesFor(request.memoryGib ?? DEFAULT_MEMORY_GIB) }),
         ...(request.egressAllowHosts ? { egressPolicy: egressPolicy(request.egressAllowHosts) } : {}),
       };
       const res = await call("create sandbox", "POST", "/sandboxes", { json: body, retry: "refused" });
