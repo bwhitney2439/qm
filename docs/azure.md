@@ -242,6 +242,18 @@ What a work subscription may differ on:
 - The app registration may need admin consent, and "Assignment required" should be on.
 - `OIDC_ALLOWED_EMAIL_DOMAIN` must be a domain the tenant has verified, or `xms_edov` is false.
 
+Sign-in, tested like production (Entra "Assignment required" on, QM allowed domain set):
+
+| Account                                      | Result                                           |
+| -------------------------------------------- | ------------------------------------------------ |
+| Directory member, assigned to the app        | Signed in                                        |
+| Directory member, not assigned               | Entra refused it before QM (`AADSTS50105`)       |
+| Personal Microsoft account (guest), assigned | QM refused it: Entra sent no email for the guest |
+
+On the free Entra plan only users can be assigned to an app; assigning a group needs
+Entra ID P1. QM's refusal page says "This is usually temporary", which misleads a person
+who is not allowed in.
+
 Still open:
 
 - An imported disk image auto-deletes after 30 days by default. Set its lifecycle before a pilot.
