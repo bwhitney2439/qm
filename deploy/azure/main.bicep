@@ -1,0 +1,291 @@
+targetScope = 'resourceGroup'
+
+param location string = resourceGroup().location
+param prefix string = 'qm'
+param coreImage string
+param publicWebUrl string
+param orgId string
+param entraTenantId string
+param entraClientId string
+param postgresAdminLogin string = 'qmadmin'
+@secure()
+param postgresAdminPassword string
+param postgresVersion string = '17'
+param sandboxBackend string = 'sprites'
+param s3proxyImage string = 'docker.io/andrewgaul/s3proxy:latest'
+
+var suffix = uniqueString(resourceGroup().id)
+var bucket = 'qm-data'
+var entraAuthority = '${az.environment().authentication.loginEndpoint}${entraTenantId}'
+var keyVaultSecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
+var coreSecretNames = [
+  'database-url'
+  'core-signing-secret'
+  'deployment-control-secret'
+  'capability-secret'
+  'portal-session-secret'
+  'portal-identity-secret'
+  'connector-secret-key'
+  'skill-signing-secret'
+  'oidc-client-secret'
+  'anthropic-api-key'
+  'sprites-token'
+  's3-access-key-id'
+  's3-secret-access-key'
+]
+
+resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: '${prefix}-logs-${suffix}'
+  location: location
+  properties: {
+    sku: { name: 'PerGB2018' }
+    retentionInDays: 30
+  }
+}
+
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: '${prefix}-core-${suffix}'
+  location: location
+}
+
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: take('${prefix}kv${suffix}', 24)
+  location: location
+  properties: {
+    tenantId: subscription().tenantId
+    sku: { family: 'A', name: 'standard' }
+    enableRbacAuthorization: true
+    enableSoftDelete: true
+    softDeleteRetentionInDays: 7
+  }
+}
+
+resource vaultReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(vault.id, identity.id, keyVaultSecretsUser)
+  scope: vault
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUser)
+  }
+}
+
+resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
+  name: '${prefix}-pg-${suffix}'
+  location: location
+  sku: { name: 'Standard_B2s', tier: 'Burstable' }
+  properties: {
+    version: postgresVersion
+    administratorLogin: postgresAdminLogin
+    administratorLoginPassword: postgresAdminPassword
+    storage: { storageSizeGB: 32, autoGrow: 'Enabled' }
+    backup: { backupRetentionDays: 7, geoRedundantBackup: 'Disabled' }
+    highAvailability: { mode: 'Disabled' }
+    network: { publicNetworkAccess: 'Enabled' }
+  }
+}
+
+resource postgresExtensions 'Microsoft.DBforPostgreSQL/flexibleServers/configurations@2024-08-01' = {
+  parent: postgres
+  name: 'azure.extensions'
+  properties: {
+    value: 'VECTOR,PG_TRGM,BTREE_GIN'
+    source: 'user-override'
+  }
+}
+
+resource postgresAzureAccess 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = {
+  parent: postgres
+  name: 'allow-azure-services'
+  properties: { startIpAddress: '0.0.0.0', endIpAddress: '0.0.0.0' }
+}
+
+resource database 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2024-08-01' = {
+  parent: postgres
+  name: 'qm'
+}
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: take('${prefix}st${suffix}', 24)
+  location: location
+  kind: 'StorageV2'
+  sku: { name: 'Standard_LRS' }
+  properties: {
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
+resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: bucket
+}
+
+resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: '${prefix}-env-${suffix}'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logs.properties.customerId
+        sharedKey: logs.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+resource s3proxy 'Microsoft.App/containerApps@2024-03-01' = {
+  name: '${prefix}-s3'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [vaultReader]
+  properties: {
+    managedEnvironmentId: environment.id
+    configuration: {
+      ingress: { external: true, targetPort: 80, transport: 'http' }
+      secrets: [
+        { name: 'storage-key', value: storage.listKeys().keys[0].value }
+        { name: 's3-access-key-id', keyVaultUrl: '${vault.properties.vaultUri}secrets/s3-access-key-id', identity: identity.id }
+        { name: 's3-secret-access-key', keyVaultUrl: '${vault.properties.vaultUri}secrets/s3-secret-access-key', identity: identity.id }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 's3proxy'
+          image: s3proxyImage
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: [
+            { name: 'S3PROXY_ENDPOINT', value: 'http://0.0.0.0:80' }
+            { name: 'S3PROXY_AUTHORIZATION', value: 'aws-v2-or-v4' }
+            { name: 'S3PROXY_IDENTITY', secretRef: 's3-access-key-id' }
+            { name: 'S3PROXY_CREDENTIAL', secretRef: 's3-secret-access-key' }
+            { name: 'S3PROXY_CORS_ALLOW_ORIGINS', value: publicWebUrl }
+            { name: 'S3PROXY_CORS_ALLOW_METHODS', value: 'GET PUT POST HEAD' }
+            { name: 'S3PROXY_CORS_ALLOW_HEADERS', value: '*' }
+            { name: 'S3PROXY_CORS_EXPOSED_HEADERS', value: 'ETag' }
+            { name: 'JCLOUDS_PROVIDER', value: 'azureblob' }
+            { name: 'JCLOUDS_ENDPOINT', value: storage.properties.primaryEndpoints.blob }
+            { name: 'JCLOUDS_IDENTITY', value: storage.name }
+            { name: 'JCLOUDS_CREDENTIAL', secretRef: 'storage-key' }
+          ]
+        }
+      ]
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
+  }
+}
+
+resource core 'Microsoft.App/containerApps@2024-03-01' = {
+  name: '${prefix}-core'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [vaultReader, postgresExtensions, database, container]
+  properties: {
+    managedEnvironmentId: environment.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: true
+        targetPort: 8000
+        transport: 'auto'
+        allowInsecure: false
+      }
+      secrets: [for name in coreSecretNames: {
+        name: name
+        keyVaultUrl: '${vault.properties.vaultUri}secrets/${name}'
+        identity: identity.id
+      }]
+    }
+    template: {
+      containers: [
+        {
+          name: 'core'
+          image: coreImage
+          resources: { cpu: json('2'), memory: '4Gi' }
+          env: [
+            { name: 'PORT', value: '8080' }
+            { name: 'PUBLIC_PORT', value: '8000' }
+            { name: 'NODE_ENV', value: 'production' }
+            { name: 'DATA_DIR', value: '/data' }
+            { name: 'ORG_ID', value: orgId }
+            { name: 'PUBLIC_WEB_URL', value: publicWebUrl }
+            { name: 'REQUIRE_SIGNED_PORTAL_IDENTITY', value: '1' }
+            { name: 'SANDBOX_BACKEND', value: sandboxBackend }
+            { name: 'SECURITY_SCREEN', value: 'off' }
+            { name: 'SNAPSHOT_STORE', value: 's3' }
+            { name: 'TRANSFER_STORE', value: 's3' }
+            { name: 'S3_BUCKET', value: bucket }
+            { name: 'S3_REGION', value: 'us-east-1' }
+            { name: 'AWS_ENDPOINT_URL_S3', value: 'https://${s3proxy.properties.configuration.ingress.fqdn}' }
+            { name: 'SPRITES_SNAPSHOT_S3_BUCKET', value: bucket }
+            { name: 'OIDC_ISSUER', value: '${entraAuthority}/v2.0' }
+            { name: 'OIDC_AUTH_ENDPOINT', value: '${entraAuthority}/oauth2/v2.0/authorize' }
+            { name: 'OIDC_TOKEN_ENDPOINT', value: '${entraAuthority}/oauth2/v2.0/token' }
+            { name: 'OIDC_USERINFO_ENDPOINT', value: 'https://graph.microsoft.com/oidc/userinfo' }
+            { name: 'OIDC_JWKS_URI', value: '${entraAuthority}/discovery/v2.0/keys' }
+            { name: 'OIDC_CLIENT_ID', value: entraClientId }
+            { name: 'OIDC_SCOPES', value: 'openid profile email' }
+            { name: 'OIDC_PRINCIPAL_CLAIM', value: 'sub' }
+            { name: 'DATABASE_URL', secretRef: 'database-url' }
+            { name: 'CORE_SIGNING_SECRET', secretRef: 'core-signing-secret' }
+            { name: 'DEPLOYMENT_CONTROL_SECRET', secretRef: 'deployment-control-secret' }
+            { name: 'CAPABILITY_SECRET', secretRef: 'capability-secret' }
+            { name: 'PORTAL_SESSION_SECRET', secretRef: 'portal-session-secret' }
+            { name: 'PORTAL_IDENTITY_SECRET', secretRef: 'portal-identity-secret' }
+            { name: 'CONNECTOR_SECRET_KEY', secretRef: 'connector-secret-key' }
+            { name: 'SKILL_SIGNING_SECRET', secretRef: 'skill-signing-secret' }
+            { name: 'OIDC_CLIENT_SECRET', secretRef: 'oidc-client-secret' }
+            { name: 'ANTHROPIC_API_KEY', secretRef: 'anthropic-api-key' }
+            { name: 'SPRITES_TOKEN', secretRef: 'sprites-token' }
+            { name: 'AWS_ACCESS_KEY_ID', secretRef: 's3-access-key-id' }
+            { name: 'AWS_SECRET_ACCESS_KEY', secretRef: 's3-secret-access-key' }
+          ]
+          probes: [
+            {
+              type: 'Liveness'
+              httpGet: { path: '/healthz', port: 8080 }
+              periodSeconds: 15
+              timeoutSeconds: 2
+            }
+            {
+              type: 'Readiness'
+              httpGet: { path: '/healthz', port: 8000 }
+              periodSeconds: 15
+              timeoutSeconds: 2
+            }
+            {
+              type: 'Startup'
+              httpGet: { path: '/healthz', port: 8080 }
+              periodSeconds: 5
+              failureThreshold: 60
+            }
+          ]
+          volumeMounts: [{ volumeName: 'data', mountPath: '/data' }]
+        }
+      ]
+      volumes: [{ name: 'data', storageType: 'EmptyDir' }]
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
+  }
+}
+
+output coreUrl string = 'https://${core.properties.configuration.ingress.fqdn}'
+output oidcRedirectHint string = '${publicWebUrl}/auth/callback'
+output s3Endpoint string = 'https://${s3proxy.properties.configuration.ingress.fqdn}'
+output postgresHost string = postgres.properties.fullyQualifiedDomainName
+output keyVaultName string = vault.name
+output storageAccountName string = storage.name

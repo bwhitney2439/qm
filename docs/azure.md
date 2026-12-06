@@ -1,0 +1,201 @@
+# QM on Microsoft Azure (design spike)
+
+Status: design spike on the `azure-spike` branch. Nothing here has run on a live Azure
+subscription yet. Facts about Azure are from Microsoft Learn as of December 2026; items
+marked **check** need a test on a real subscription before a pilot depends on them.
+
+## Summary
+
+| Piece              | Azure service                                                        | Code change                       | Effort    |
+| ------------------ | -------------------------------------------------------------------- | --------------------------------- | --------- |
+| Core               | Azure Container Apps (ACA), one app, two ports                       | None                              | 1–2 days  |
+| Database           | Azure Database for PostgreSQL Flexible Server + pgvector             | None (check one REVOKE)           | 0.5 day   |
+| Object storage     | Blob Storage behind an S3 shim (s3proxy on ACA)                      | None                              | 1 day     |
+| Secrets            | Key Vault, referenced by ACA through a managed identity              | None                              | 0.5 day   |
+| Sign-in            | Entra ID through the existing generic OIDC settings                  | None for `sub`; small for `email` | 0.5 day   |
+| Agent computers    | Keep Sprites or E2B first; later an `azure` backend on ACA Sandboxes | New backend, ~600–900 lines       | 2–3 weeks |
+| Published web apps | Off (as today); later an ACA deploy provider                         | New provider                      | 1–2 weeks |
+
+Recommended first slice: core, Postgres, Blob and Key Vault on Azure, with sign-in by
+Entra ID, and agent computers still on Sprites (or E2B). This needs no QM code change.
+[`deploy/azure/main.bicep`](../deploy/azure/main.bicep) describes it.
+
+## How QM plugs into a platform
+
+QM has four seams. Each Azure piece goes into one of them.
+
+1. **Deploy target**: where core runs. The `qm` CLI has targets in `cli/src/backends/`
+   (`docker`, `fly`, `aws`, `render`). A target builds the core image, stores secrets,
+   and sets core's environment. Core itself only needs a container, Postgres and its
+   environment variables, so a new platform can start with a template and no CLI target.
+2. **Sandbox backend** ("agent computer"): `Sandbox` in `src/sandbox/sandbox.ts`,
+   built in `src/wiring.ts`, chosen per computer by `src/sandbox/sandbox-routing.ts`,
+   named by `SandboxBackendName`. Most backends reuse `createExecSandboxBase`
+   (`src/sandbox/exec-sandbox-base.ts`). A backend then gives only: run a script,
+   read and write a file, make sure the machine exists, and delete it.
+3. **Deploy provider** (published web apps): `src/deploy/*-deploy-provider.ts`, chosen by
+   `DEPLOY_PROVIDER` in `src/deploy/deploy-settings.ts`.
+4. **Object storage**: the AWS S3 SDK, used when `SNAPSHOT_STORE=s3` and
+   `TRANSFER_STORE=s3`. `AWS_ENDPOINT_URL_S3` points it at any S3-compatible store.
+
+## Core on Azure Container Apps
+
+- One container app runs the existing core image (`deploy/core/Dockerfile`).
+- Ingress goes to `PUBLIC_PORT=8000` (front door: sign-in and web UI). The API stays on
+  `PORT=8080`, used by the health probe only. ACA supports WebSockets and HTTP/2.
+- `minReplicas: 1` keeps it always on. Start with one replica, the same as the Fly
+  template. Core supports more than one instance, so the pilot can raise this later.
+- `/data` is an `EmptyDir`. With S3 storage on, nothing durable lives there.
+- ACA cannot run a Docker daemon (no privileged containers). This blocks only
+  `SANDBOX_BACKEND=local` and `DEPLOY_PROVIDER=docker`, which a pilot does not need.
+- Slack Socket Mode is an outbound connection, so it works unchanged.
+- App Service for Containers would also work. ACA is better here: it has the same
+  scale model, managed identity and Key Vault references, and it is also the home of
+  ACA Sandboxes for the later agent-computer step.
+
+## Postgres: Flexible Server
+
+- Use PostgreSQL 17 or 18. Both are supported on Flexible Server.
+- Allow the three extensions QM uses: `vector` (pgvector 0.8.x), `pg_trgm` and
+  `btree_gin`. Set the server parameter `azure.extensions` to `VECTOR,PG_TRGM,BTREE_GIN`.
+  The Bicep template does this.
+- There is no true superuser. The admin login is in `azure_pg_admin`.
+- **Risk, check:** on Fly Managed Postgres, QM's schema fails on
+  `REVOKE ALL ON FUNCTION … FROM PUBLIC` (an open upstream issue). On Azure, the admin
+  owns these functions, and Postgres lets an owner revoke on its own functions, so it
+  should pass. Microsoft's docs do not say so directly. Test it first: boot core once
+  against an empty Flexible Server database.
+- Burstable `B2s` is enough for a pilot. Use private networking (VNet) for anything
+  beyond a pilot; the template uses "allow Azure services" to stay small.
+
+## Object storage: Blob Storage
+
+Blob Storage has no S3 API. QM talks only S3. Two options:
+
+| Option                                      | Work                                                                                                                                                                                             | Notes                                                                                                                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **S3 shim** (s3proxy, `azureblob` provider) | None in QM                                                                                                                                                                                       | One more small container app. Recommended for the pilot.                                                                                                           |
+| Native Blob adapter in QM                   | 6 files use `@aws-sdk/client-s3`: `src/persistence/s3.ts`, `blob-transfer.ts`, `src/files/durable-byte-store.ts`, `direct-file-upload.ts`, `src/sandbox/home-snapshot.ts`, `src/web/releases.ts` | About 1–2 weeks with tests. Presigned uploads become SAS URLs. Adds a second storage path, which the spec's "duplication" and "config-matrix" lenses warn against. |
+
+The shim must be **public**, not a sidecar on localhost. Core gives the browser
+presigned S3 URLs for direct file upload (`src/files/direct-file-upload.ts`), so the
+browser must reach the shim. The template gives s3proxy its own HTTPS ingress and CORS
+for the QM origin only.
+
+**Check:** s3proxy with presigned multipart upload (`UploadPart`) and `aws-v4`
+signatures. If it fails, set no `S3_BUCKET` for direct uploads and keep only server-side
+storage on the shim, or build the native adapter.
+
+## Secrets: Key Vault
+
+- Put every core secret in Key Vault. The template lists the names (`coreSecretNames`).
+- One user-assigned managed identity has the role "Key Vault Secrets User". ACA reads
+  each secret by reference. An unversioned reference refreshes within 30 minutes and
+  restarts the revision.
+- Generate the QM signing secrets the same way `qm secrets` does (32+ random bytes).
+
+## Sign-in: Entra ID
+
+QM's front door takes any OIDC provider through `OIDC_*` variables
+(`plugins/portal/src/index.ts`). No code is needed for Entra ID:
+
+| Variable                 | Value                                                                 |
+| ------------------------ | --------------------------------------------------------------------- |
+| `OIDC_ISSUER`            | `https://login.microsoftonline.com/<tenant-id>/v2.0`                  |
+| `OIDC_AUTH_ENDPOINT`     | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize` |
+| `OIDC_TOKEN_ENDPOINT`    | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token`     |
+| `OIDC_USERINFO_ENDPOINT` | `https://graph.microsoft.com/oidc/userinfo`                           |
+| `OIDC_JWKS_URI`          | `https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys`   |
+| `OIDC_SCOPES`            | `openid profile email`                                                |
+| `OIDC_PRINCIPAL_CLAIM`   | `sub`                                                                 |
+
+Register a single-tenant app in Entra ID with redirect URI
+`<PUBLIC_WEB_URL>/auth/callback`. Turn on "Assignment required" on its enterprise app,
+then assign the pilot users or a group. That is the access list.
+
+**Gap:** with `OIDC_PRINCIPAL_CLAIM=email`, QM requires `email_verified: true` from
+userinfo (`resolvePrincipal` in `plugins/portal/src/oidc.ts`). Entra ID does not send
+`email_verified`. So use `sub`, and leave `OIDC_ALLOWED_EMAIL_DOMAIN` and
+`OIDC_ALLOWED_EMAILS` unset (they need `email`). Email-keyed sign-in needs a small
+change: accept Entra's `xms_edov` (email domain owner verified) optional claim as
+verification. About a day with tests. **Check:** that Slack identity linking works when
+web principals are `sub` values.
+
+## Agent computers
+
+Today the user's setup uses Sprites: a persistent Linux VM per scope with a durable disk,
+checkpoints, and an exec API. The best Azure match is the one closest to that.
+
+| Option                                       | Isolation         | Persistent disk               | Exec API                                                                | Pause/resume                           | Fit with QM                                                                                                                                                    |
+| -------------------------------------------- | ----------------- | ----------------------------- | ----------------------------------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **ACA Sandboxes**                            | microVM           | Yes (data disk, Blob volumes) | Yes, plus file ops                                                      | Yes, memory and disk snapshots         | **Closest to Sprites.** New `azure` backend on `createExecSandboxBase`.                                                                                        |
+| ACA dynamic sessions (custom container)      | Hyper-V           | No                            | No: you ship your own HTTP server                                       | No (idle cooldown, 5–60 min)           | Like E2B without snapshots. Needs an in-container exec agent and home snapshot to Blob on every teardown. Microsoft now points new work to ACA Sandboxes.      |
+| ACI (confidential or standard) + Azure Files | Hyper-V / SEV-SNP | Yes (Azure Files, root only)  | No usable one: `az container exec` is interactive, one process, no args | Stop/start loses the container's state | Needs an in-container exec agent. Slow cold start. Poor fit.                                                                                                   |
+| ACI serverless sandboxes (preview)           | Hyper-V microVM   | Snapshots                     | **check**                                                               | Snapshots                              | Promising, but preview. Watch it.                                                                                                                              |
+| AKS + Kata (`kata-vm-isolation`)             | VM per pod        | Yes (PVC)                     | Kubernetes exec                                                         | No (pod restart)                       | Works, close to the `porter` backend. Most operations work: a cluster, Azure Linux node pools, nested-virt VM sizes. Use only if the company already runs AKS. |
+
+**Recommendation: ACA Sandboxes.** Microsoft announced it as generally available in
+September 2026; some Learn pages still say preview, so **check** the status and region.
+
+Code an `azure` backend needs (same shape as `e2b-sandbox.ts` or `modal-sandbox.ts`):
+
+1. `src/sandbox/azure-client.ts`: a thin wrapper over the ACA Sandboxes SDK or REST API:
+   create, get, exec, read and write file, suspend, resume, delete. Auth by the core
+   managed identity (role "Container Apps SandboxGroup Data Owner").
+2. `src/sandbox/azure-sandbox.ts`: a `Sandbox` built on `createExecSandboxBase`, with
+   `writablePersistence: "resident_disk"`, `parksOnTeardown: true` (suspend), and
+   `egressEnforcement: "domain"` if the sandbox egress policy can carry QM's egress proxy.
+3. Add `"azure"` to `SandboxBackendName`, its settings to `src/sandbox/sandbox-settings.ts`
+   and `src/config.ts`, its build in `src/wiring.ts`, its secrets to `cli/src/secrets.ts`,
+   and decide if it keeps tenants apart (`TENANT_SEPARATED` in `sandbox-routing.ts`).
+4. An image: reuse the shared agent image (`deploy/e2b/e2b.Dockerfile` is the nearest
+   model) so the agent gets the same machine as on other providers ("provider drift").
+5. Tests on a fake client, like `test/e2b-sandbox.test.ts`, plus one live smoke script
+   like `scripts/aws-sandbox-smoke.ts`.
+
+Effort: about 2–3 weeks for one engineer, including the image and a live smoke test.
+
+## Published web apps
+
+Off on the current personal deployment, and not needed for a pilot. Later, an
+`azure` deploy provider can run each app as its own Container App (closest models:
+`render-deploy-provider.ts` or `aws-deploy-provider.ts`, which uses App Runner). About
+1–2 weeks.
+
+## Model access
+
+Background jobs need a model API key, not a personal Claude subscription. For a work
+pilot, check whether the company wants Claude through its Azure agreement (Microsoft
+Foundry) and whether QM's model gateway (`docs/model-gateway.md`) can point at it. This
+is a procurement question more than a code question.
+
+## Risks
+
+1. **Postgres REVOKE** (see above). Low risk, one test.
+2. **s3proxy and presigned multipart uploads.** Medium risk, one test. The fallback is a
+   native Blob adapter.
+3. **Entra `email_verified`.** Known. Use `sub`, or a small code change.
+4. **ACA Sandboxes maturity** (GA status, quotas, regions, cost). Medium risk. Keep
+   Sprites/E2B until a smoke test passes.
+5. **Data leaving Azure.** With Sprites or E2B, agent computers and their files run
+   outside Azure. A company security review may reject that for real data. Agree on
+   pilot data rules before the pilot, or move agent computers to Azure first.
+6. **Fork upkeep.** The pilot runs a source fork. Keep changes small and in new files,
+   and merge upstream often (`update-qm`). The repository guide suggests a private
+   standalone repository for an organization's fork.
+
+## First slice: steps
+
+1. Build and push the core image to Azure Container Registry (or use the published
+   image).
+2. Create the Entra ID app registration. Note the tenant ID, client ID and secret.
+3. Deploy the template:
+   `az deployment group create -g <rg> -f deploy/azure/main.bicep -p coreImage=… publicWebUrl=… orgId=… entraTenantId=… entraClientId=… postgresAdminPassword=…`
+4. Put the secrets in Key Vault (names in the template), including `database-url`
+   (`postgres://qmadmin:<password>@<postgresHost>:5432/qm?sslmode=require`) and the s3proxy
+   key pair.
+5. Restart the core revision. Check `/healthz`, sign in with Entra ID, run one chat
+   turn, upload one file (tests the shim), and run one command on a Sprite.
+
+Cost for the slice is mostly the Postgres server, two always-on container apps and
+Log Analytics. Estimate it with the Azure pricing calculator before step 3.
