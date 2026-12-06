@@ -246,6 +246,8 @@ import { createModalSandbox, type StoredModalSandbox } from "./sandbox/modal-san
 import { createSdkModalClient } from "./sandbox/modal-client.ts";
 import { tenantModalClient, tenantSandboxChoice, tenantSuperserveSandbox } from "./sandbox/tenant-sandbox-shape.ts";
 import { createPorterSandbox } from "./sandbox/porter-sandbox.ts";
+import { createAzureSandbox, type StoredAzureSandbox } from "./sandbox/azure-sandbox.ts";
+import { createAzureSandboxClient } from "./sandbox/azure-client.ts";
 import { createSandboxRouter, type SandboxBackendName } from "./sandbox/sandbox-routing.ts";
 import {
   upgradeLegacySandboxes,
@@ -1171,6 +1173,37 @@ export function buildApp(
       onError: sandboxOnError,
     });
   };
+  const buildAzure = (): Sandbox => {
+    const azure = config.azureSandbox;
+    if (!azure.group || !azure.subscriptionId || !azure.resourceGroup || !azure.region || !azure.image)
+      throw new Error(
+        "SANDBOX_BACKEND=azure requires AZURE_SANDBOX_GROUP, AZURE_SANDBOX_SUBSCRIPTION_ID, AZURE_SANDBOX_RESOURCE_GROUP, AZURE_SANDBOX_REGION and AZURE_SANDBOX_IMAGE",
+      );
+    return createAzureSandbox({
+      client: createAzureSandboxClient({
+        subscriptionId: azure.subscriptionId,
+        resourceGroup: azure.resourceGroup,
+        group: azure.group,
+        region: azure.region,
+      }),
+      image: { diskImage: azure.image },
+      ...(azure.memoryGib ? { memoryGib: azure.memoryGib } : {}),
+      keepWarmSec: Math.ceil(config.backgroundJobTtlMaxMs / 1000),
+      ...(azure.egressProxyUrl ? { egressProxyUrl: azure.egressProxyUrl } : {}),
+      ...(azure.snapshotIntervalSec !== undefined ? { snapshotIntervalMs: azure.snapshotIntervalSec * 1000 } : {}),
+      ...(azure.snapshotS3Bucket
+        ? { snapshots: createS3SnapshotStore({ bucket: azure.snapshotS3Bucket, prefix: "azure-home" }) }
+        : {}),
+      store: artifactMap<StoredAzureSandbox>("azure_sandbox_bodies"),
+      advisoryLock,
+      extraTools: deploymentLayer.advertisedTools,
+      credentialPaths: deploymentLayer.credentialPaths,
+      layerToolFiles: () => deploymentLayer.installFiles,
+      blobTransfer,
+      ...controlPlaneOpts(config),
+      onError: sandboxOnError,
+    });
+  };
   const buildBackend: Record<Config["sandboxBackend"], () => Sandbox> = {
     local: buildLocal,
     sprites: buildSprites,
@@ -1183,6 +1216,7 @@ export function buildApp(
     render: buildRender,
     superserve: buildSuperserve,
     "do-managed-agents": buildManagedAgents,
+    azure: buildAzure,
   };
   const enabledBackends = new Set(enabledSandboxBackends(config));
   const sandboxBackends: Partial<Record<SandboxBackendName, Sandbox>> = {

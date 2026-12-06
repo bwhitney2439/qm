@@ -1,6 +1,6 @@
 # Replacing Sprites with an Azure agent computer (design)
 
-Status: design, with live probe results (see "Probe results"). No QM code exists yet. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
+Status: phase 0 probes done (see "Probe results"). Phase 1 backend built and tested against a fake client (see "Code (phase 1)"); not yet run against a real sandbox group. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
 `@azure/containerapps-sandbox` npm package, as of December 2026. Items marked
 **probe** must be tested on a real subscription before we build on them.
 
@@ -128,13 +128,14 @@ The default tier is XL (4 vCPU, 8 GiB, 80 GiB). Sprites give 8 CPUs and 100 GB, 
 2XL (8 vCPU, 16 GiB, 160 GiB) if users need the same headroom. It costs about twice as
 much while running.
 
-### Why QM turns off Azure's auto-suspend
+### Why Azure's auto-suspend is only a backstop
 
 Azure counts a sandbox as idle when it gets no exec, file or ingress call. A background
 process (a dev server, a long build) makes none of those, so Azure would freeze it. QM
-already knows which processes run, so QM decides: stop after a used turn unless work is
-running, and stop deep-idle computers in the maintenance sweep. The Render backend
-does the same for the same reason.
+already knows which processes run, so QM decides: it stops the computer after a used
+turn unless work is running. QM keeps Azure's auto-suspend on, with the interval set to
+the longest background job lifetime (`BACKGROUND_JOB_TTL_MAX_MS`), so a computer QM
+forgets still stops. A frozen process resumes when the computer wakes (probe 5).
 
 ## The agent image
 
@@ -150,37 +151,56 @@ does the same for the same reason.
 
 ## Configuration
 
-New settings, all on core (no secret: auth uses the managed identity):
+New settings, all on core. There is no secret: the client gets a token from
+`DefaultAzureCredential` (managed identity on Azure, `az login` locally). The identity
+needs the "Container Apps SandboxGroup Data Owner" role on the group.
 
-| Variable                                                                                                       | Meaning                                               |
-| -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `SANDBOX_BACKEND=azure`                                                                                        | Make `azure` the default for new computers            |
-| `AZURE_SANDBOX_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`, `AZURE_SANDBOX_GROUP`, `AZURE_SANDBOX_REGION` | Where the sandbox group is                            |
-| `AZURE_SANDBOX_IMAGE`                                                                                          | ACR image reference, pinned by digest                 |
-| `AZURE_SANDBOX_TIER`                                                                                           | Default size; `memory_gib` on a computer overrides it |
-| `AZURE_SANDBOX_SNAPSHOT_S3_BUCKET`                                                                             | Bucket for portable home tars (Blob through the shim) |
+| Variable                                                                                | Meaning                                                                                |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `SANDBOX_BACKEND=azure`                                                                 | Make `azure` the default for new computers                                             |
+| `AZURE_SANDBOX_GROUP`                                                                   | Turns the backend on. Without it, the other `AZURE_SANDBOX_*` settings are ignored     |
+| `AZURE_SANDBOX_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`, `AZURE_SANDBOX_REGION` | Where the group is. Required when the group is set                                     |
+| `AZURE_SANDBOX_IMAGE`                                                                   | Disk image name in the group. `public:ubuntu` names a Microsoft public image. Required |
+| `AZURE_SANDBOX_MEMORY_GIB`                                                              | Optional size for new computers: 1, 2, 4, 8, 16 or 32. CPU is half a core per GiB      |
+| `AZURE_SANDBOX_SNAPSHOT_S3_BUCKET`                                                      | Optional bucket for portable home tars (Blob through the shim)                         |
+| `AZURE_SANDBOX_SNAPSHOT_INTERVAL_SEC`                                                   | Optional. Least time between provider snapshots of one computer. Default 300           |
 
-`EGRESS_PROXY_URL` and `DEEP_IDLE_MACHINE_MS` keep their meaning.
+`EGRESS_PROXY_URL` (or its `azure` form) keeps its meaning: with it set, a computer is
+created with an egress policy that denies all hosts except the proxy host.
 
-## Code to write
+## Code (phase 1)
 
-| File                                               | What                                                                                                                               | Size                              |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| `src/sandbox/azure-client.ts`                      | Thin wrapper over the SDK: create, get, list, delete, exec, files, stop, resume, snapshot, disk image import. Retries 429 and 5xx. | ~300 lines                        |
-| `src/sandbox/azure-sandbox.ts`                     | The `Sandbox`, on `createExecSandboxBase`                                                                                          | ~600 lines                        |
-| `src/sandbox/sandbox-routing.ts`                   | Add `"azure"` to `SandboxBackendName`; add to `TENANT_SEPARATED` if one group per tenant                                           | small                             |
-| `src/sandbox/sandbox-settings.ts`, `src/config.ts` | The settings above, strict parsing                                                                                                 | ~60 lines                         |
-| `src/wiring.ts`                                    | `buildAzure()`, store `azure_sandbox_bodies`                                                                                       | ~40 lines                         |
-| `cli/src/secrets.ts`, deployment references        | Docs for the new target settings                                                                                                   | small                             |
-| `deploy/azure/main.bicep`                          | Sandbox group, VNet connection, role assignment, ACR                                                                               | ~80 lines                         |
-| `test/azure-sandbox.test.ts`                       | Fake client: provision, resume, snapshot rotation, restore, destroy export, egress re-apply, reaping                               | within the spec's test-line limit |
-| `scripts/azure-sandbox-smoke.ts`                   | Live smoke test against a real group                                                                                               | ~150 lines                        |
-| `docs/sandbox-preservation.md`                     | An Azure paragraph                                                                                                                 | small                             |
+| File                                          | What                                                                                                     |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `src/sandbox/azure-client.ts`                 | REST client for the data plane: create, get, delete, stop, resume, exec, files, snapshot. No SDK         |
+| `src/sandbox/azure-sandbox.ts`                | The `Sandbox`, on `createExecSandboxBase`                                                                |
+| `src/sandbox/sandbox-routing.ts`              | `"azure"` in `SandboxBackendName`. Not tenant-separated: one group serves one deployment                 |
+| `src/sandbox/sandbox-settings.ts`             | The settings above, strict parsing                                                                       |
+| `src/wiring.ts`                               | `buildAzure()`                                                                                           |
+| `db/migrations/0027-azure-sandbox-bodies.sql` | Table `azure_sandbox_bodies` for computer records                                                        |
+| `test/azure-sandbox.test.ts`                  | Fake client: create, run, teardown snapshot and stop, wake on 409, restore from snapshot, status, retire |
 
-No database migration: sandbox records use the existing `artifactMap` store.
+How it works:
 
-Pin the SDK version. Microsoft made breaking changes between its beta releases. Keep
-all SDK calls inside `azure-client.ts`, so the next breaking change touches one file.
+- **Run.** Each command runs through `executeShellCommand`, wrapped so it stops at 590 s
+  (Azure ends the call at 600 s but leaves the process running) and so each stream is cut
+  at 1 MB with a notice (Azure kills a command whose output passes 1 MiB). A script
+  over 64 KiB is uploaded as a file first.
+- **Wake.** A call that gets `409 SandboxNotRunning` resumes the computer and tries once more.
+- **Teardown.** QM snapshots the computer (at most once per 5 minutes), deletes the
+  previous snapshot, and stops the computer unless a background job runs.
+- **Lost computer.** When Azure no longer has the computer, QM creates a new one from the
+  newest snapshot, with the egress policy passed again (probe 7).
+- **Restart.** Stop and resume. If that fails, QM re-creates from the newest snapshot.
+  A restart with `memory_gib` is refused: Azure cannot resize a computer made from a snapshot.
+
+Not built yet: the disk-image import at boot, the maintenance sweep for deep-idle
+computers, the Bicep for the group, and a live smoke test.
+
+Schema change: one new table, `azure_sandbox_bodies` (`id text`, `json jsonb`,
+`tenant_id uuid`, primary key `(tenant_id, id)`, row-level security and claim functions
+like the other `*_sandbox_bodies` tables). A row looks like this (invented example):
+`{"sandboxId":"sbx-1","snapshotId":"snap-2","snapshotAtMs":1796000000000,"pending":false,"lastSnapshotMs":1796000000000}`.
 
 ## Moving users off Sprites
 
@@ -200,7 +220,7 @@ QM stores a backend per computer, so both backends run at once.
 | Phase              | Work                                                                                                | Time      |
 | ------------------ | --------------------------------------------------------------------------------------------------- | --------- |
 | 0. Probes          | Create one sandbox group in a test subscription. Run the unknowns below with a script. Go or no-go. | 3 days    |
-| 1. Backend         | Client, backend, wiring, fake-client tests                                                          | 1.5 weeks |
+| 1. Backend         | Client, backend, wiring, fake-client tests (done)                                                   | 1.5 weeks |
 | 2. Image and infra | Agent image, ACR import, Bicep for the group, VNet, egress proxy                                    | 4 days    |
 | 3. Live            | Smoke test, dev instance on Azure, run real agent turns                                             | 3 days    |
 | 4. Migrate         | Move pilot users from Sprites; watch errors and cost                                                | 1 week    |

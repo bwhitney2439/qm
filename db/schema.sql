@@ -169,6 +169,16 @@ CREATE FUNCTION public.claim_aws_sandbox_bodies_tenants() RETURNS TABLE(tenant_i
     SET search_path TO 'public', 'pg_temp'
     AS $$ SELECT DISTINCT tenant_id, 'aws_sandbox_bodies'::text FROM aws_sandbox_bodies WHERE true AND tenant_id IN (SELECT qm_serving_tenants()) $$;
 
+CREATE FUNCTION public.claim_azure_sandbox_bodies() RETURNS TABLE(tenant_id uuid, id text)
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$ SELECT tenant_id, id FROM azure_sandbox_bodies WHERE true AND tenant_id IN (SELECT qm_serving_tenants()) ORDER BY tenant_id, id $$;
+
+CREATE FUNCTION public.claim_azure_sandbox_bodies_tenants() RETURNS TABLE(tenant_id uuid, id text)
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$ SELECT DISTINCT tenant_id, 'azure_sandbox_bodies'::text FROM azure_sandbox_bodies WHERE true AND tenant_id IN (SELECT qm_serving_tenants()) $$;
+
 CREATE FUNCTION public.claim_base_model_configs() RETURNS TABLE(tenant_id uuid, id text)
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'public', 'pg_temp'
@@ -2085,6 +2095,12 @@ CREATE TABLE public.aws_sandbox_bodies (
     tenant_id uuid DEFAULT public.qm_bound_tenant() NOT NULL
 );
 
+CREATE TABLE public.azure_sandbox_bodies (
+    id text NOT NULL,
+    json jsonb NOT NULL,
+    tenant_id uuid DEFAULT public.qm_bound_tenant() NOT NULL
+);
+
 CREATE TABLE public.base_model_configs (
     id text NOT NULL,
     json jsonb NOT NULL,
@@ -3556,6 +3572,9 @@ ALTER TABLE ONLY public.aws_deploy_bodies
 ALTER TABLE ONLY public.aws_sandbox_bodies
     ADD CONSTRAINT aws_sandbox_bodies_pkey PRIMARY KEY (tenant_id, id);
 
+ALTER TABLE ONLY public.azure_sandbox_bodies
+    ADD CONSTRAINT azure_sandbox_bodies_pkey PRIMARY KEY (tenant_id, id);
+
 ALTER TABLE ONLY public.base_model_configs
     ADD CONSTRAINT base_model_configs_pkey PRIMARY KEY (tenant_id, id);
 
@@ -4455,6 +4474,9 @@ ALTER TABLE ONLY public.aws_deploy_bodies
 ALTER TABLE ONLY public.aws_sandbox_bodies
     ADD CONSTRAINT aws_sandbox_bodies_tenant FOREIGN KEY (tenant_id) REFERENCES public.tenants(id);
 
+ALTER TABLE ONLY public.azure_sandbox_bodies
+    ADD CONSTRAINT azure_sandbox_bodies_tenant FOREIGN KEY (tenant_id) REFERENCES public.tenants(id);
+
 ALTER TABLE ONLY public.base_model_configs
     ADD CONSTRAINT base_model_configs_tenant FOREIGN KEY (tenant_id) REFERENCES public.tenants(id);
 
@@ -4966,6 +4988,8 @@ ALTER TABLE public.aws_deploy_bodies ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE public.aws_sandbox_bodies ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE public.azure_sandbox_bodies ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE public.base_model_configs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE public.blobs ENABLE ROW LEVEL SECURITY;
@@ -5263,6 +5287,8 @@ CREATE POLICY tenant_isolation ON public.audit_log USING ((tenant_id = public.qm
 CREATE POLICY tenant_isolation ON public.aws_deploy_bodies USING ((tenant_id = public.qm_bound_tenant())) WITH CHECK ((tenant_id = public.qm_bound_tenant()));
 
 CREATE POLICY tenant_isolation ON public.aws_sandbox_bodies USING ((tenant_id = public.qm_bound_tenant())) WITH CHECK ((tenant_id = public.qm_bound_tenant()));
+
+CREATE POLICY tenant_isolation ON public.azure_sandbox_bodies USING ((tenant_id = public.qm_bound_tenant())) WITH CHECK ((tenant_id = public.qm_bound_tenant()));
 
 CREATE POLICY tenant_isolation ON public.base_model_configs USING ((tenant_id = public.qm_bound_tenant())) WITH CHECK ((tenant_id = public.qm_bound_tenant()));
 
@@ -5595,3 +5621,4 @@ INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0023-m
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0024-validate-items-target-seq-kind', '38dd0a8303ce8d6903e72d1055bc861d1a35501f86dd994acef5b73661bbf0b8');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0025-items-target-seq-index', 'ac464d7027d2f9475f5bb6972c9032559a51164e2e7be5a3872822f1846a4d14');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0026-todo-profiles', '445d938fca30f0354267978ccc55783db17ed600adc9f222175546b11dcee5f6');
+INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0027-azure-sandbox-bodies', '840c17a50d44579d8fc036253d5d6e0ed13bba9373d81f97fdbe496b148aca60');

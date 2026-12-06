@@ -21,6 +21,7 @@ export interface SandboxSettings {
   sandboxImages: SandboxImages;
   porterSandbox: PorterSandboxEnv;
   renderSandbox: RenderSandboxEnv;
+  azureSandbox: AzureSandboxEnv;
 }
 
 interface AwsSandboxEnv {
@@ -156,6 +157,54 @@ function spritesSandboxEnv(env: NodeJS.ProcessEnv): SpritesSandboxEnv {
       : {}),
     ...(env.SPRITES_SNAPSHOT_S3_BUCKET ? { snapshotS3Bucket: env.SPRITES_SNAPSHOT_S3_BUCKET } : {}),
     ...optNum(env, "SANDBOX_TIMEOUT_SEC", "defaultTimeoutSec"),
+  };
+}
+
+interface AzureSandboxEnv {
+  subscriptionId?: string;
+  resourceGroup?: string;
+  group?: string;
+  region?: string;
+  image?: { name: string; isPublic: boolean };
+  memoryGib?: number;
+  egressProxyUrl?: string;
+  snapshotS3Bucket?: string;
+  snapshotIntervalSec?: number;
+}
+
+const AZURE_SANDBOX_MEMORY_GIB = [1, 2, 4, 8, 16, 32];
+const AZURE_PUBLIC_IMAGE = "public:";
+
+function azureSandboxEnv(env: NodeJS.ProcessEnv): AzureSandboxEnv {
+  const group = env.AZURE_SANDBOX_GROUP?.trim();
+  if (!group) return {};
+  const required = {
+    AZURE_SANDBOX_SUBSCRIPTION_ID: env.AZURE_SANDBOX_SUBSCRIPTION_ID?.trim(),
+    AZURE_SANDBOX_RESOURCE_GROUP: env.AZURE_SANDBOX_RESOURCE_GROUP?.trim(),
+    AZURE_SANDBOX_REGION: env.AZURE_SANDBOX_REGION?.trim(),
+    AZURE_SANDBOX_IMAGE: env.AZURE_SANDBOX_IMAGE?.trim(),
+  };
+  const missing = Object.entries(required)
+    .filter(([, value]) => !value)
+    .map(([key]) => key);
+  if (missing.length) throw new Error(`AZURE_SANDBOX_GROUP requires ${missing.join(", ")}`);
+  const image = required.AZURE_SANDBOX_IMAGE!;
+  const isPublic = image.startsWith(AZURE_PUBLIC_IMAGE);
+  const imageName = isPublic ? image.slice(AZURE_PUBLIC_IMAGE.length) : image;
+  if (!imageName) throw new Error(`AZURE_SANDBOX_IMAGE needs an image name after "${AZURE_PUBLIC_IMAGE}"`);
+  const memoryGib = numEnvStrict("AZURE_SANDBOX_MEMORY_GIB", env.AZURE_SANDBOX_MEMORY_GIB);
+  if (memoryGib !== undefined && !AZURE_SANDBOX_MEMORY_GIB.includes(memoryGib))
+    throw new Error(`AZURE_SANDBOX_MEMORY_GIB must be one of ${AZURE_SANDBOX_MEMORY_GIB.join(", ")}`);
+  return {
+    subscriptionId: required.AZURE_SANDBOX_SUBSCRIPTION_ID!,
+    resourceGroup: required.AZURE_SANDBOX_RESOURCE_GROUP!,
+    group,
+    region: required.AZURE_SANDBOX_REGION!,
+    image: { name: imageName, isPublic },
+    ...(memoryGib !== undefined ? { memoryGib } : {}),
+    ...egressProxyFor(env, "azure"),
+    ...(env.AZURE_SANDBOX_SNAPSHOT_S3_BUCKET ? { snapshotS3Bucket: env.AZURE_SANDBOX_SNAPSHOT_S3_BUCKET } : {}),
+    ...optNum(env, "AZURE_SANDBOX_SNAPSHOT_INTERVAL_SEC", "snapshotIntervalSec"),
   };
 }
 
@@ -443,7 +492,7 @@ export function superserveGenerationKey(
 
 export type SandboxImages = Record<string, Partial<Record<SandboxBackendName, string>>>;
 
-const IMAGE_BACKENDS: Record<Exclude<SandboxBackendName, "sprites">, true> = {
+const IMAGE_BACKENDS: Record<Exclude<SandboxBackendName, "sprites" | "azure">, true> = {
   aws: true,
   local: true,
   smolmachines: true,
@@ -491,6 +540,7 @@ export function enabledSandboxBackends(config: SandboxSettings): SandboxBackendN
     aws: Boolean(config.awsSandbox?.s3Bucket),
     porter: Boolean(config.porterSandbox?.token),
     render: Boolean(config.renderSandbox?.apiKey && config.renderSandbox?.workspaceId && config.renderSandbox?.image),
+    azure: Boolean(config.azureSandbox?.group),
   };
   const enabled = new Set<SandboxBackendName>([config.sandboxBackend]);
   for (const [name, on] of Object.entries(credentialed)) {
@@ -513,17 +563,18 @@ function sandboxBackendEnvStrict(value: string | undefined, name = "SANDBOX_BACK
     backend === "superserve" ||
     backend === "do-managed-agents" ||
     backend === "porter" ||
-    backend === "render"
+    backend === "render" ||
+    backend === "azure"
   )
     return backend;
   throw new Error(
-    `${name}=${JSON.stringify(value)} is not recognized — use aws, local, sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, or render, or unset it.`,
+    `${name}=${JSON.stringify(value)} is not recognized — use aws, local, sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, render, or azure, or unset it.`,
   );
 }
 
 function warnUnprotectedSandboxes(env: NodeJS.ProcessEnv): void {
   if (
-    ["sprites", "e2b", "modal", "smolmachines", "porter", "render", "do-managed-agents"].includes(
+    ["sprites", "e2b", "modal", "smolmachines", "porter", "render", "do-managed-agents", "azure"].includes(
       env.SANDBOX_BACKEND ?? "",
     ) &&
     !egressProxyFor(env, env.SANDBOX_BACKEND ?? "").egressProxyUrl
@@ -569,7 +620,7 @@ export function sandboxSettings(env: NodeJS.ProcessEnv): SandboxSettings {
   }
   if (env.NODE_ENV === "production" && !env.SANDBOX_BACKEND?.trim()) {
     throw new Error(
-      "SANDBOX_BACKEND must be set explicitly in production — use sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, render, aws, or local.",
+      "SANDBOX_BACKEND must be set explicitly in production — use sprites, smolmachines, e2b, modal, porter, agent37, superserve, do-managed-agents, render, azure, aws, or local.",
     );
   }
   const sandboxBackend = sandboxBackendEnvStrict(env.SANDBOX_BACKEND);
@@ -615,6 +666,7 @@ export function sandboxSettings(env: NodeJS.ProcessEnv): SandboxSettings {
     porterSandbox: porterSandboxEnv(env),
     renderSandbox: renderSandboxEnv(env),
     e2bSandbox: e2bSandboxEnv(env),
+    azureSandbox: azureSandboxEnv(env),
     managedAgentsSandbox: managedAgentsSandboxEnv(env),
     modalSandbox: modalSandboxEnv(env),
     sandboxImages: sandboxImagesEnv(env.SANDBOX_IMAGES),

@@ -18,6 +18,7 @@ const providerCoverage: Record<SandboxBackendName, true> = {
   superserve: true,
   render: true,
   "do-managed-agents": true,
+  azure: true,
 };
 
 export const sandboxProviders = Object.keys(providerCoverage) as SandboxBackendName[];
