@@ -251,30 +251,36 @@ private endpoint (4 or 5). The environments add no fixed fee on the Consumption 
 
 ## Deploy: steps
 
-The template deploys in two passes, because both container apps read secrets from Key
-Vault when they start.
+`deploy/azure/deploy.sh` does the whole deploy. Sign in with `az login` first, and run it
+in a real terminal: it may ask for the model API key.
 
-1. Register the resource providers once: `Microsoft.App`, `Microsoft.ContainerRegistry`,
-   `Microsoft.DBforPostgreSQL`, `Microsoft.KeyVault`, `Microsoft.Storage`,
-   `Microsoft.OperationalInsights`, `Microsoft.ManagedIdentity`.
-2. Create the Entra ID app registration (single tenant). Add the optional ID-token claims
-   `email` and `xms_edov`. Note the tenant ID and client ID.
-3. Pass 1, everything except the apps:
-   `az deployment group create -g <rg> -f deploy/azure/main.bicep -p deployApps=false coreImage=unused publicWebUrl=https://placeholder.invalid orgId=… entraTenantId=… entraClientId=… allowedEmailDomain=… postgresAdminPassword=… deployerObjectId=<your object id>`
-   It outputs `coreUrl` and the registry. Set the app's redirect URI to `<coreUrl>/auth/callback`.
-4. Build and push `deploy/core/Dockerfile` and `deploy/e2b/e2b.Dockerfile` for
-   `linux/amd64` to the registry (`az acr build`, or `docker buildx` where ACR Tasks are
-   blocked).
-5. Import the agent image into the sandbox group: `POST /diskimages` with
-   `source: {kind: "registry", imageUrl, authentication: {identity: {type: "UserAssigned", identityResourceId}}}`
-   (`deploy/azure/sandbox-api.sh`). Note the returned `id`.
-6. Put the secrets in Key Vault: `database-url`
-   (`postgres://qmadmin:<password>@<postgresHost>:5432/qm?sslmode=require`), the s3proxy key
-   pair, `oidc-client-secret`, `anthropic-api-key`, and the signing secrets (each
-   `openssl rand -hex 32`).
-7. Pass 2: the same command with `deployApps=true`, `coreImage=<registry>/qm-core:<tag>`,
-   `publicWebUrl=<coreUrl>` and `azureSandboxImage=<disk image id>`.
-8. Check `/healthz`, sign in, and run one command on the agent computer.
+```bash
+RG=qm-pilot LOCATION=uksouth ORG_ID=qm-pilot deploy/azure/deploy.sh
+```
+
+Optional settings: `PREFIX` (default `qm`), `PRIVATE_NETWORK` (default `true`),
+`MODEL_BASE_URL` and `FOUNDRY_ACCOUNT_ID` for Claude on Foundry, `ALLOWED_EMAIL_DOMAIN`
+(default: the tenant's default domain), `APP_NAME`, and `ANTHROPIC_API_KEY` to skip the
+prompt. It is safe to run again; it keeps existing secrets and the Postgres password.
+
+What it does:
+
+1. Registers the resource providers and creates the resource group.
+2. Creates or updates the Entra ID app: single tenant, optional ID-token claims `email`
+   and `xms_edov`, "assignment required" on, and assigns you.
+3. Pass 1 of `main.bicep` with `deployApps=false`: network, Postgres, Key Vault, Blob,
+   registry, sandbox group. Both apps read Key Vault secrets when they start, so they
+   wait for pass 2. Sets the app's redirect URI to `<coreUrl>/auth/callback`.
+4. Writes the secrets to Key Vault. It makes random ones and reuses ones already there.
+5. Builds `qm-core`, `qm-agent` and, with the private network, `qm-egress` for
+   `linux/amd64` with `docker buildx`, and pushes them. ACR Tasks are not used, because
+   some subscriptions block them.
+6. Imports the agent image into the sandbox group with auto-delete off (it is on, 30
+   days, by default) and waits for it to be ready.
+7. Pass 2 with `deployApps=true`, then waits for `/healthz`.
+
+Then sign in, and run one command on the agent computer. Assign other people to the
+Entra app (Enterprise applications → Users and groups) before they can sign in.
 
 ## Full rollout test (6 December 2026)
 
@@ -319,7 +325,7 @@ who is not allowed in.
 
 Still open:
 
-- An imported disk image auto-deletes after 30 days by default. Set its lifecycle before a pilot.
+- An imported disk image auto-deletes after 30 days by default. `deploy.sh` now turns that off.
 - Fixed since: the deep-idle sweep now deletes computers left by failed first starts.
 - No egress proxy in this run: sandboxes ran with open egress. See Private network.
 - File upload through s3proxy (presigned multipart) was not tested. s3proxy does not
