@@ -134,6 +134,8 @@ checkpoints, and an exec API. The best Azure match is the one closest to that.
 | ACI serverless sandboxes (preview)           | Hyper-V microVM   | Snapshots                     | **check**                                                               | Snapshots                              | Promising, but preview. Watch it.                                                                                                                              |
 | AKS + Kata (`kata-vm-isolation`)             | VM per pod        | Yes (PVC)                     | Kubernetes exec                                                         | No (pod restart)                       | Works, close to the `porter` backend. Most operations work: a cluster, Azure Linux node pools, nested-virt VM sizes. Use only if the company already runs AKS. |
 
+The full design is in [`azure-sandbox.md`](./azure-sandbox.md).
+
 **Recommendation: ACA Sandboxes.** Microsoft announced it as generally available in
 September 2026; some Learn pages still say preview, so **check** the status and region.
 

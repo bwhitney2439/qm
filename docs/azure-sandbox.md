@@ -1,0 +1,241 @@
+# Replacing Sprites with an Azure agent computer (design)
+
+Status: design only, on the `azure-spike` branch. No code and no Azure resources exist
+yet. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
+`@azure/containerapps-sandbox` npm package, as of December 2026. Items marked
+**probe** must be tested on a real subscription before we build on them.
+
+Read [`azure.md`](./azure.md) first for core, Postgres, storage and sign-in on Azure.
+
+## Decision
+
+Build a new QM sandbox backend, `azure`, on **Azure Container Apps (ACA) Sandboxes**.
+
+- ACA Sandboxes gives one microVM per sandbox, with its own Linux kernel.
+- It has the same building blocks as Sprites: a disk that persists, an exec API, a files
+  API, stop and resume, snapshots, and per-sandbox egress rules.
+- It went GA in September 2026, in 41 regions. Its Node SDK
+  (`@azure/containerapps-sandbox`) is still beta, and its data-plane API version is
+  still a preview version.
+- Sprites and `azure` can run side by side. QM picks a backend per computer, so users
+  move over one at a time.
+
+Effort: about **4 weeks** for one engineer. That is 3 days of live probes, about
+2.5 weeks to build and test, and 1 week to migrate and harden.
+
+Fallback, if the probes fail: AKS with Kata pod sandboxing, built like the existing
+`porter` backend. It works, but it needs a Kubernetes cluster to run.
+
+## What Sprites gives QM today
+
+`src/sandbox/sprites-sandbox.ts` and `docs/sandbox-preservation.md` define the
+behaviour the replacement must keep. The agent must get the same machine on every
+provider (the spec's "provider drift" rule).
+
+| Need                            | How Sprites does it                                        | ACA Sandboxes match                                                 |
+| ------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------- |
+| One durable computer per scope  | One sprite per scope, whole disk persists                  | One sandbox per scope; disk kept while stopped                      |
+| Run a command                   | WebSocket exec, stdin carries the script                   | `executeShellCommand` → `{exitCode, stdout, stderr}`                |
+| Read and write files            | Filesystem API                                             | `files`, `files/list`, `files/stat`, `files/mkdir`                  |
+| Sleep when idle, wake fast      | Sprite sleeps; wakes on use                                | `stop` / `resume` (under a second, per Microsoft)                   |
+| Keep background processes alive | Tasks API holds the sprite awake                           | Turn off provider auto-suspend; QM decides when to stop (see below) |
+| Rollback point                  | Copy-on-write checkpoint every used turn (max 1 per 5 min) | `snapshot` (memory + disk); restore = create from snapshot          |
+| Survive delete                  | Export home tar to S3 before delete                        | Same tar export, to Blob through the S3 shim                        |
+| Egress only through QM's proxy  | Network policy: allow proxy host only                      | `egressPolicy`: default Deny, allow proxy host                      |
+| Size the memory                 | Resources policy, in place                                 | Pick a tier at create; resize = re-create from snapshot (**probe**) |
+| Tenant separation               | Token and name prefix per tenant                           | One sandbox group per tenant, or one per deployment                 |
+| Health and status               | `check`, checkpoint list                                   | `GET` sandbox state, snapshot records                               |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph ACA["Azure Container Apps environment (VNet)"]
+    CORE["QM core<br/>managed identity"]
+    EGRESS["Egress proxy<br/>(deploy/egress-proxy)"]
+    S3["s3proxy<br/>(S3 → Blob)"]
+  end
+  PG[("Postgres<br/>azure_sandbox_bodies")]
+  BLOB[("Blob Storage<br/>home tars")]
+  ACR[("Container Registry<br/>qm agent image")]
+  subgraph GROUP["Sandbox group (one region)"]
+    IMG["Disk image<br/>qm-agent:&lt;release&gt;"]
+    SB1["Sandbox: scope A<br/>microVM, disk"]
+    SB2["Sandbox: scope B"]
+    SNAP["Snapshots<br/>newest per scope"]
+  end
+
+  CORE -- "Entra token<br/>exec · files · stop/resume · snapshot" --> GROUP
+  CORE <--> PG
+  CORE --> S3 --> BLOB
+  ACR -- "import (managed identity)" --> IMG
+  IMG --> SB1
+  IMG --> SB2
+  SB1 -- "egress: proxy only" --> EGRESS
+  SB2 -- "egress: proxy only" --> EGRESS
+  SB1 -. "home tar via presigned URL" .-> S3
+```
+
+- **Control path.** Core calls the data plane at `https://management.<region>.azuredevcompute.io`
+  with an Entra token for its managed identity (scope
+  `https://management.azuredevcompute.io/.default`). The identity has the role
+  "Container Apps SandboxGroup Data Owner" on the sandbox group only. No secret is
+  stored.
+- **Data path.** Commands and files go over the data-plane API. Sandboxes have no
+  inbound ports.
+- **Egress path.** Each sandbox gets an egress policy that denies everything except the
+  QM egress proxy. The proxy runs as a container app. With a VNet connection on the
+  group, the sandboxes reach it on a private address.
+- **State.** Postgres holds one record per computer: sandbox id, newest snapshot id,
+  last capture time, pending marker, and errors. A cross-core advisory lock guards
+  create, snapshot, restore and delete, the same as Sprites.
+
+## How the `Sandbox` interface maps
+
+The backend is built on `createExecSandboxBase` (`src/sandbox/exec-sandbox-base.ts`),
+like Sprites, E2B and Modal. The base needs only: exec, read and write a file, make sure
+the machine exists, and delete it. Process sessions, file ops, blob staging and export
+reuse the shared helpers (`exec-process-session.ts`, `exec-file-ops.ts`,
+`home-snapshot.ts`).
+
+| QM call                    | ACA Sandboxes calls                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `provision`                | Read the record. If a sandbox exists: `GET`, and `resume` if Stopped. If not: write a pending record, then `POST /sandboxes` from the release disk image (or the newest snapshot), with labels `qm-org`, `qm-scope`, `qm-kind`, the tier, the egress policy and lifecycle `autoSuspend: off`, `autoDelete: off`. Poll `GET` until Running. Hydrate the home tar if there is no snapshot. Clear the pending marker. |
+| `run`                      | `executeShellCommand` with the script wrapped in `timeout <n>`. A script over 64 KiB is written to `/tmp` with the files API first, then run (Modal does the same).                                                                                                                                                                                                                                                |
+| `readFile` / `writeFile`   | Files API. Large files go through blob staging (presigned S3 URL fetched inside the sandbox), the same as other backends.                                                                                                                                                                                                                                                                                          |
+| `startProcess` and friends | Shared `createExecProcessSessions`: `nohup` plus a process directory. No provider hold is needed, because QM, not Azure, decides when to stop.                                                                                                                                                                                                                                                                     |
+| `teardown` (used turn)     | If a snapshot is due (max 1 per 5 min): `POST /sandboxes/{id}/snapshot`, store its id, delete the older one. Then `stop`, unless `keepWarm` keeps background work running.                                                                                                                                                                                                                                         |
+| `teardown` with `destroy`  | Export the home tar to Blob, then delete the sandbox and its snapshots. A failed export refuses the delete.                                                                                                                                                                                                                                                                                                        |
+| `computerStatus`           | `GET` sandbox state (Running / Stopped / …) and the snapshot record → `recovery.strategy: "provider_snapshot"`.                                                                                                                                                                                                                                                                                                    |
+| `restartComputer`          | Stop and resume. If the sandbox is unhealthy, create a new sandbox from the newest snapshot, re-apply the egress policy (snapshots do not keep it), then delete the broken one. A new `memoryGb` re-creates from a snapshot with the new tier (**probe**).                                                                                                                                                         |
+| `reapDeepIdle`             | List Running sandboxes by label. Stop each one with no running process and no use for `DEEP_IDLE_MACHINE_MS`. Delete untracked sandboxes after ten minutes, like Modal.                                                                                                                                                                                                                                            |
+| `destroyScope`             | Same as destroy teardown.                                                                                                                                                                                                                                                                                                                                                                                          |
+
+Profile the agent sees:
+
+```ts
+{
+  backend: "azure",
+  writablePersistence: "resident_disk",
+  parksOnTeardown: true,
+  processSessions: true,
+  sizesMemory: true,
+  egressEnforcement: "domain",
+  spec: { os: "Ubuntu", cpus: 4, memoryMb: 8192, diskGb: 80, homeDir: "/home/user" }
+}
+```
+
+The default tier is XL (4 vCPU, 8 GiB, 80 GiB). Sprites give 8 CPUs and 100 GB, so pick
+2XL (8 vCPU, 16 GiB, 160 GiB) if users need the same headroom. It costs about twice as
+much while running.
+
+### Why QM turns off Azure's auto-suspend
+
+Azure counts a sandbox as idle when it gets no exec, file or ingress call. A background
+process (a dev server, a long build) makes none of those, so Azure would freeze it. QM
+already knows which processes run, so QM decides: stop after a used turn unless work is
+running, and stop deep-idle computers in the maintenance sweep. The Render backend
+does the same for the same reason.
+
+## The agent image
+
+1. Build the shared agent image. Use `deploy/e2b/e2b.Dockerfile` as the model, so the
+   agent gets the same tools as on other providers.
+2. Push it to Azure Container Registry, tagged by QM release.
+3. Import it into the sandbox group as a disk image (`diskImages.create`, pulled with
+   the group's managed identity). One core does this at boot under a leader lease, and
+   records the image in Postgres. The Render backend's golden-image flow
+   (`render-base.ts`) is the pattern.
+4. A computer keeps the image it was created from. A new release only affects new
+   computers and re-creates.
+
+## Configuration
+
+New settings, all on core (no secret: auth uses the managed identity):
+
+| Variable                                                                                                       | Meaning                                               |
+| -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `SANDBOX_BACKEND=azure`                                                                                        | Make `azure` the default for new computers            |
+| `AZURE_SANDBOX_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`, `AZURE_SANDBOX_GROUP`, `AZURE_SANDBOX_REGION` | Where the sandbox group is                            |
+| `AZURE_SANDBOX_IMAGE`                                                                                          | ACR image reference, pinned by digest                 |
+| `AZURE_SANDBOX_TIER`                                                                                           | Default size; `memory_gib` on a computer overrides it |
+| `AZURE_SANDBOX_SNAPSHOT_S3_BUCKET`                                                                             | Bucket for portable home tars (Blob through the shim) |
+
+`EGRESS_PROXY_URL` and `DEEP_IDLE_MACHINE_MS` keep their meaning.
+
+## Code to write
+
+| File                                               | What                                                                                                                               | Size                              |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| `src/sandbox/azure-client.ts`                      | Thin wrapper over the SDK: create, get, list, delete, exec, files, stop, resume, snapshot, disk image import. Retries 429 and 5xx. | ~300 lines                        |
+| `src/sandbox/azure-sandbox.ts`                     | The `Sandbox`, on `createExecSandboxBase`                                                                                          | ~600 lines                        |
+| `src/sandbox/sandbox-routing.ts`                   | Add `"azure"` to `SandboxBackendName`; add to `TENANT_SEPARATED` if one group per tenant                                           | small                             |
+| `src/sandbox/sandbox-settings.ts`, `src/config.ts` | The settings above, strict parsing                                                                                                 | ~60 lines                         |
+| `src/wiring.ts`                                    | `buildAzure()`, store `azure_sandbox_bodies`                                                                                       | ~40 lines                         |
+| `cli/src/secrets.ts`, deployment references        | Docs for the new target settings                                                                                                   | small                             |
+| `deploy/azure/main.bicep`                          | Sandbox group, VNet connection, role assignment, ACR                                                                               | ~80 lines                         |
+| `test/azure-sandbox.test.ts`                       | Fake client: provision, resume, snapshot rotation, restore, destroy export, egress re-apply, reaping                               | within the spec's test-line limit |
+| `scripts/azure-sandbox-smoke.ts`                   | Live smoke test against a real group                                                                                               | ~150 lines                        |
+| `docs/sandbox-preservation.md`                     | An Azure paragraph                                                                                                                 | small                             |
+
+No database migration: sandbox records use the existing `artifactMap` store.
+
+Pin the SDK version. Microsoft made breaking changes between its beta releases. Keep
+all SDK calls inside `azure-client.ts`, so the next breaking change touches one file.
+
+## Moving users off Sprites
+
+QM stores a backend per computer, so both backends run at once.
+
+1. Set `SANDBOX_BACKEND=azure`. New computers go to Azure. Existing ones stay on Sprites.
+2. For each Sprites computer: retire it. With `SPRITES_SNAPSHOT_S3_BUCKET` set, retire
+   exports the home tar first.
+3. Copy the tar from the Sprites prefix to the Azure prefix in the bucket (a small
+   script; **probe** the key layout in `home-snapshot.ts`).
+4. The user's next turn creates an Azure computer, which hydrates from the tar.
+5. Files and installed tools in the home move. Running processes and system-wide
+   installs do not. Tell users before the move.
+
+## Phases
+
+| Phase              | Work                                                                                                | Time      |
+| ------------------ | --------------------------------------------------------------------------------------------------- | --------- |
+| 0. Probes          | Create one sandbox group in a test subscription. Run the unknowns below with a script. Go or no-go. | 3 days    |
+| 1. Backend         | Client, backend, wiring, fake-client tests                                                          | 1.5 weeks |
+| 2. Image and infra | Agent image, ACR import, Bicep for the group, VNet, egress proxy                                    | 4 days    |
+| 3. Live            | Smoke test, dev instance on Azure, run real agent turns                                             | 3 days    |
+| 4. Migrate         | Move pilot users from Sprites; watch errors and cost                                                | 1 week    |
+
+## Probes (phase 0)
+
+Each one is a yes/no test. A "no" on 1–3 means switch to the AKS + Kata fallback.
+
+1. Exec: longest command it allows, stdout size limit, and behaviour on timeout.
+2. A background process keeps running between exec calls when auto-suspend is off.
+3. Stop and resume keeps the disk, and resume is fast (under 5 seconds).
+4. Snapshot and restore: time, size limits, how long snapshots are kept.
+5. Egress policy: default Deny plus one allowed host works, including after a restore.
+6. Memory resize: restore a snapshot onto a bigger tier.
+7. Data-plane token scope and endpoint work with a managed identity in our tenant.
+8. The ARM API version for `Microsoft.App/sandboxGroups` that our subscription offers
+   (`az provider show -n Microsoft.App`).
+9. Price per hour for the chosen tier, and the cost of a stopped sandbox and its snapshot.
+
+## Risks
+
+| Risk                                                | Impact                        | What we do                                                               |
+| --------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------ |
+| SDK is beta; data-plane API is a preview version    | Breaking changes              | Pin the version; one wrapper file; smoke test in CI against a test group |
+| No published SLA found                              | Hard to promise uptime        | Ask Microsoft before a production rollout; fine for a pilot              |
+| Background processes frozen by the platform         | Lost work                     | QM controls suspend (above); probe 2                                     |
+| Snapshot retention unknown                          | Lost rollback points          | Keep the portable tar export as the durable copy                         |
+| Quota: 300 active cores per region per subscription | About 75 running XL computers | Stop idle computers fast; request more quota                             |
+| Cost unknown                                        | Budget risk                   | Probe 9; stop idle computers; pick the smallest tier that works          |
+| Region lock: a group stays in one region            | No region failover            | Pick the region next to core; tars in Blob are the recovery path         |
+
+## Not in scope
+
+- Published web apps (`DEPLOY_PROVIDER`). ACA Sandboxes can expose ports, so a later
+  `azure` deploy provider could reuse this client.
+- Credential injection with egress `Transform` rules. It could replace parts of QM's
+  egress proxy later, but QM's proxy already does this on every provider.
