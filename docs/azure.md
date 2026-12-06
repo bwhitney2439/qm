@@ -259,6 +259,8 @@ RG=qm-pilot LOCATION=uksouth ORG_ID=qm-pilot deploy/azure/deploy.sh
 ```
 
 Optional settings: `PREFIX` (default `qm`), `PRIVATE_NETWORK` (default `true`),
+`EGRESS_PROXY` (default: same as `PRIVATE_NETWORK`; it needs a second Container Apps
+environment, and trial subscriptions allow one per region),
 `MODEL_BASE_URL` and `FOUNDRY_ACCOUNT_ID` for Claude on Foundry, `ALLOWED_EMAIL_DOMAIN`
 (default: the tenant's default domain), `APP_NAME`, and `ANTHROPIC_API_KEY` to skip the
 prompt. It is safe to run again; it keeps existing secrets and the Postgres password.

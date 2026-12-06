@@ -40,6 +40,7 @@ resource deployerAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = i
 resource vnetConnection 'Microsoft.App/sandboxGroups/vnetConnections@2026-07-01' = if (!empty(subnetId)) {
   parent: sandboxGroup
   name: 'private'
+  location: location
   properties: { subnetId: subnetId }
 }
 

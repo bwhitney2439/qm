@@ -7,6 +7,7 @@ export PYTHONWARNINGS=ignore
 : "${ORG_ID:?set ORG_ID, a short name for this deployment}"
 PREFIX=${PREFIX:-qm}
 PRIVATE_NETWORK=${PRIVATE_NETWORK:-true}
+EGRESS_PROXY=${EGRESS_PROXY:-$PRIVATE_NETWORK}
 MODEL_BASE_URL=${MODEL_BASE_URL:-}
 FOUNDRY_ACCOUNT_ID=${FOUNDRY_ACCOUNT_ID:-}
 APP_NAME=${APP_NAME:-QM ($RG)}
@@ -98,7 +99,7 @@ build() { docker buildx build --platform linux/amd64 -f "$repo/$1" -t "$registry
 build deploy/core/Dockerfile qm-core --build-arg "GIT_SHA=$tag"
 build deploy/e2b/e2b.Dockerfile qm-agent
 egress_image=""
-if [ "$PRIVATE_NETWORK" = true ]; then
+if [ "$EGRESS_PROXY" = true ]; then
   build deploy/egress-proxy/Dockerfile qm-egress
   egress_image="$registry/qm-egress:$tag"
 fi
