@@ -1,7 +1,6 @@
 # Replacing Sprites with an Azure agent computer (design)
 
-Status: design only, on the `azure-spike` branch. No code and no Azure resources exist
-yet. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
+Status: design, with live probe results (see "Probe results"). No QM code exists yet. Azure facts are from Microsoft's ACA Sandboxes docs, Microsoft Learn and the
 `@azure/containerapps-sandbox` npm package, as of December 2026. Items marked
 **probe** must be tested on a real subscription before we build on them.
 
@@ -32,19 +31,19 @@ Fallback, if the probes fail: AKS with Kata pod sandboxing, built like the exist
 behaviour the replacement must keep. The agent must get the same machine on every
 provider (the spec's "provider drift" rule).
 
-| Need                            | How Sprites does it                                        | ACA Sandboxes match                                                 |
-| ------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------- |
-| One durable computer per scope  | One sprite per scope, whole disk persists                  | One sandbox per scope; disk kept while stopped                      |
-| Run a command                   | WebSocket exec, stdin carries the script                   | `executeShellCommand` → `{exitCode, stdout, stderr}`                |
-| Read and write files            | Filesystem API                                             | `files`, `files/list`, `files/stat`, `files/mkdir`                  |
-| Sleep when idle, wake fast      | Sprite sleeps; wakes on use                                | `stop` / `resume` (under a second, per Microsoft)                   |
-| Keep background processes alive | Tasks API holds the sprite awake                           | Turn off provider auto-suspend; QM decides when to stop (see below) |
-| Rollback point                  | Copy-on-write checkpoint every used turn (max 1 per 5 min) | `snapshot` (memory + disk); restore = create from snapshot          |
-| Survive delete                  | Export home tar to S3 before delete                        | Same tar export, to Blob through the S3 shim                        |
-| Egress only through QM's proxy  | Network policy: allow proxy host only                      | `egressPolicy`: default Deny, allow proxy host                      |
-| Size the memory                 | Resources policy, in place                                 | Pick a tier at create; resize = re-create from snapshot (**probe**) |
-| Tenant separation               | Token and name prefix per tenant                           | One sandbox group per tenant, or one per deployment                 |
-| Health and status               | `check`, checkpoint list                                   | `GET` sandbox state, snapshot records                               |
+| Need                            | How Sprites does it                                        | ACA Sandboxes match                                                        |
+| ------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------- |
+| One durable computer per scope  | One sprite per scope, whole disk persists                  | One sandbox per scope; disk kept while stopped                             |
+| Run a command                   | WebSocket exec, stdin carries the script                   | `executeShellCommand` → `{exitCode, stdout, stderr}`                       |
+| Read and write files            | Filesystem API                                             | `files`, `files/list`, `files/stat`, `files/mkdir`                         |
+| Sleep when idle, wake fast      | Sprite sleeps; wakes on use                                | `stop` / `resume` (under a second, per Microsoft)                          |
+| Keep background processes alive | Tasks API holds the sprite awake                           | Turn off provider auto-suspend; QM decides when to stop (see below)        |
+| Rollback point                  | Copy-on-write checkpoint every used turn (max 1 per 5 min) | `snapshot` (memory + disk); restore = create from snapshot                 |
+| Survive delete                  | Export home tar to S3 before delete                        | Same tar export, to Blob through the S3 shim                               |
+| Egress only through QM's proxy  | Network policy: allow proxy host only                      | `egressPolicy`: default Deny, allow proxy host                             |
+| Size the memory                 | Resources policy, in place                                 | Pick a tier at create; resize = commit to an image, create bigger (tested) |
+| Tenant separation               | Token and name prefix per tenant                           | One sandbox group per tenant, or one per deployment                        |
+| Health and status               | `check`, checkpoint list                                   | `GET` sandbox state, snapshot records                                      |
 
 ## Architecture
 
@@ -107,7 +106,7 @@ reuse the shared helpers (`exec-process-session.ts`, `exec-file-ops.ts`,
 | `teardown` (used turn)     | If a snapshot is due (max 1 per 5 min): `POST /sandboxes/{id}/snapshot`, store its id, delete the older one. Then `stop`, unless `keepWarm` keeps background work running.                                                                                                                                                                                                                                         |
 | `teardown` with `destroy`  | Export the home tar to Blob, then delete the sandbox and its snapshots. A failed export refuses the delete.                                                                                                                                                                                                                                                                                                        |
 | `computerStatus`           | `GET` sandbox state (Running / Stopped / …) and the snapshot record → `recovery.strategy: "provider_snapshot"`.                                                                                                                                                                                                                                                                                                    |
-| `restartComputer`          | Stop and resume. If the sandbox is unhealthy, create a new sandbox from the newest snapshot, re-apply the egress policy (snapshots do not keep it), then delete the broken one. A new `memoryGb` re-creates from a snapshot with the new tier (**probe**).                                                                                                                                                         |
+| `restartComputer`          | Stop and resume. If the sandbox is unhealthy, create a new sandbox from the newest snapshot, re-apply the egress policy (snapshots do not keep it), then delete the broken one. A new `memoryGb` commits the sandbox to a disk image and creates a bigger sandbox from it (a snapshot cannot change size).                                                                                                         |
 | `reapDeepIdle`             | List Running sandboxes by label. Stop each one with no running process and no use for `DEEP_IDLE_MACHINE_MS`. Delete untracked sandboxes after ten minutes, like Modal.                                                                                                                                                                                                                                            |
 | `destroyScope`             | Same as destroy teardown.                                                                                                                                                                                                                                                                                                                                                                                          |
 
@@ -206,20 +205,43 @@ QM stores a backend per computer, so both backends run at once.
 | 3. Live            | Smoke test, dev instance on Azure, run real agent turns                                             | 3 days    |
 | 4. Migrate         | Move pilot users from Sprites; watch errors and cost                                                | 1 week    |
 
-## Probes (phase 0)
+## Probe results (phase 0, run 6 December 2026)
 
-Each one is a yes/no test. A "no" on 1–3 means switch to the AKS + Kata fallback.
+Run on a Free Trial subscription in UK South with [`deploy/azure/sandbox-api.sh`](../deploy/azure/sandbox-api.sh)
+and Microsoft's public `ubuntu` image, size 1 vCPU / 2 GiB. **Verdict: go.** No probe
+failed. Five findings change the design; they are marked **design change**.
 
-1. Exec: longest command it allows, stdout size limit, and behaviour on timeout.
-2. A background process keeps running between exec calls when auto-suspend is off.
-3. Stop and resume keeps the disk, and resume is fast (under 5 seconds).
-4. Snapshot and restore: time, size limits, how long snapshots are kept.
-5. Egress policy: default Deny plus one allowed host works, including after a restore.
-6. Memory resize: restore a snapshot onto a bigger tier.
-7. Data-plane token scope and endpoint work with a managed identity in our tenant.
-8. The ARM API version for `Microsoft.App/sandboxGroups` that our subscription offers
-   (`az provider show -n Microsoft.App`).
-9. Price per hour for the chosen tier, and the cost of a stopped sandbox and its snapshot.
+| #   | Probe                | Result                                                                                                                                                                                                                                                                                                                                              |
+| --- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Exec                 | Works: exit code, stdout and stderr come back. A 5-minute command finished. **Design change:** one call is capped at 600 seconds; at the cap the call returns exit 137 but the process keeps running. Each of stdout and stderr is capped at 1 MiB, and Azure kills the command when output goes over. Two commands can run at once on one sandbox. |
+| 2   | Background process   | With Azure auto-suspend on (the default: 300 s, memory mode), the sandbox was stopped about 6 minutes after the last call **while a background process ran**; the process froze and carried on after resume. With auto-suspend off, it ran with no gaps. Confirms the design: QM turns auto-suspend off and stops computers itself.                 |
+| 3   | Stop and resume      | Stop took about 6 s, resume about 1 s. Files, running processes and the egress policy all survived. **Design change:** a command sent to a stopped sandbox fails with `409 SandboxNotRunning`; it does not wake the sandbox, so QM must `resume` first.                                                                                             |
+| 4   | Snapshot and restore | A snapshot of a sandbox holding 500 MB of new data took 5.3 s (1 GB stored). Restore made a running sandbox in 0.7 s with the files intact. Snapshots auto-delete after 30 days by default.                                                                                                                                                         |
+| 5   | Egress policy        | `defaultAction: Deny` plus one allowed host: the allowed host returned 200, others 403, a raw IP failed. **Design change:** a sandbox restored from a snapshot has no egress policy unless the create request passes it again (passing it works).                                                                                                   |
+| 6   | Resize               | **Design change:** a create from a snapshot refuses `resources`, and there is no resize call. What works: `commit` the sandbox to a disk image (2.5 s), then create from that image with the bigger size (2 s). Files are kept and the disk grows with the tier (20 → 40 GiB); memory and processes are not kept, the same as a Sprites restart.    |
+| 7   | Auth                 | A user token for `https://management.azuredevcompute.io` works with the data-plane role. Not yet tested with a managed identity (phase 3).                                                                                                                                                                                                          |
+| 8   | API versions         | ARM: `Microsoft.App/sandboxGroups@2026-07-01` (GA) and `2026-02-01-preview`; the group reports its endpoint as `https://management.uksouth.azuredevcompute.io`. Data plane: `2026-09-01-preview` and `2026-02-01-preview` work; `2026-07-01` returns 401. Unknown routes or methods also return 401, not 404 or 405.                                |
+| 9   | Cost                 | Pending: Cost Management shows usage about a day later.                                                                                                                                                                                                                                                                                             |
+
+Other facts seen:
+
+- A new sandbox from a public image was Running in under 1 second.
+- The `ubuntu` image is Ubuntu 26.04, user `root`, home `/root`, with git, curl and Python 3
+  but no Node. QM's own image (phase 2) adds the rest.
+- Files API: `POST files?path=` with the raw bytes uploads (20 MB in 3.6 s); `GET files?path=`
+  downloads (0.4 s). Checksums matched.
+- Default disk is 10× the memory in GiB (2 GiB → 20 GiB).
+
+What the findings change in the backend:
+
+- `run`: wrap every script in `timeout` below 600 s and cap output inside the sandbox
+  (write to a file, return the tail), as `superserve-sandbox.ts` does with its 2 MiB cap.
+  Kill the process group when the call times out. Commands longer than 10 minutes use
+  process sessions.
+- `provision`: `resume` a Stopped sandbox before any call.
+- Every create from a snapshot or image passes the egress policy again.
+- `restartComputer` with a new `memoryGb`: commit, create from the image with the new tier,
+  delete the old sandbox and the image.
 
 ## Risks
 
@@ -227,8 +249,8 @@ Each one is a yes/no test. A "no" on 1–3 means switch to the AKS + Kata fallba
 | --------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------ |
 | SDK is beta; data-plane API is a preview version    | Breaking changes              | Pin the version; one wrapper file; smoke test in CI against a test group |
 | No published SLA found                              | Hard to promise uptime        | Ask Microsoft before a production rollout; fine for a pilot              |
-| Background processes frozen by the platform         | Lost work                     | QM controls suspend (above); probe 2                                     |
-| Snapshot retention unknown                          | Lost rollback points          | Keep the portable tar export as the durable copy                         |
+| Background processes frozen by the platform         | Lost work                     | QM controls suspend (above); confirmed by probe 2                        |
+| Snapshots auto-delete after 30 days                 | Lost rollback points          | Keep the portable tar export as the durable copy                         |
 | Quota: 300 active cores per region per subscription | About 75 running XL computers | Stop idle computers fast; request more quota                             |
 | Cost unknown                                        | Budget risk                   | Probe 9; stop idle computers; pick the smallest tier that works          |
 | Region lock: a group stays in one region            | No region failover            | Pick the region next to core; tars in Blob are the recovery path         |
