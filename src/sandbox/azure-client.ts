@@ -63,6 +63,7 @@ export interface AzureSandboxClientOptions {
   resourceGroup: string;
   group: string;
   region: string;
+  vnetConnection?: string;
   credential?: TokenCredential;
   fetch?: typeof fetch;
 }
@@ -174,6 +175,7 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
         },
         ...(fromSnapshot ? {} : { resources: resourcesFor(request.memoryGib ?? DEFAULT_MEMORY_GIB) }),
         ...(request.egressAllowHosts ? { egressPolicy: egressPolicy(request.egressAllowHosts) } : {}),
+        ...(opts.vnetConnection ? { vnetConnectionName: opts.vnetConnection } : {}),
       };
       const res = await call("create sandbox", "POST", "/sandboxes", { json: body, retry: "refused" });
       return json<AzureSandboxInfo>("create sandbox", res);

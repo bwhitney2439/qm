@@ -1179,6 +1179,7 @@ export function buildApp(
         resourceGroup: azure.resourceGroup,
         group: azure.group,
         region: azure.region,
+        ...(azure.vnetConnection ? { vnetConnection: azure.vnetConnection } : {}),
       }),
       image: { diskImage: azure.image },
       ...(azure.memoryGib ? { memoryGib: azure.memoryGib } : {}),

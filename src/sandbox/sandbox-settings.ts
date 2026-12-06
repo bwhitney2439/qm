@@ -166,6 +166,7 @@ interface AzureSandboxEnv {
   resourceGroup?: string;
   group?: string;
   region?: string;
+  vnetConnection?: string;
   image?: AzureDiskImage;
   memoryGib?: number;
   egressProxyUrl?: string;
@@ -200,6 +201,7 @@ function azureSandboxEnv(env: NodeJS.ProcessEnv): AzureSandboxEnv {
     resourceGroup: required.AZURE_SANDBOX_RESOURCE_GROUP!,
     group,
     region: required.AZURE_SANDBOX_REGION!,
+    ...(env.AZURE_SANDBOX_VNET_CONNECTION?.trim() ? { vnetConnection: env.AZURE_SANDBOX_VNET_CONNECTION.trim() } : {}),
     image: publicName ? { name: publicName, isPublic: true } : { id: image, isPublic: false },
     ...(memoryGib !== undefined ? { memoryGib } : {}),
     ...egressProxyFor(env, "azure"),

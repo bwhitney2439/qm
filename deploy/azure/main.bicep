@@ -19,6 +19,11 @@ param deployApps bool = true
 param deployerObjectId string = ''
 param registryName string = take('${prefix}acr${uniqueString(resourceGroup().id)}', 50)
 param s3proxyImage string = 'docker.io/andrewgaul/s3proxy:latest'
+param privateNetwork bool = true
+param deployerIp string = ''
+param egressProxyImage string = ''
+param modelBaseUrl string = ''
+param foundryAccountId string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var bucket = 'qm-data'
@@ -27,6 +32,14 @@ var keyVaultSecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
 var keyVaultSecretsOfficer = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
 var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var useAzureSandbox = sandboxBackend == 'azure'
+var useEgressProxy = privateNetwork && !empty(egressProxyImage)
+var foundryZones = [
+  'privatelink.cognitiveservices.azure.com'
+  'privatelink.openai.azure.com'
+  'privatelink.services.ai.azure.com'
+]
+var usePrivateFoundry = privateNetwork && !empty(foundryAccountId)
+var deployerIpRules = empty(deployerIp) ? [] : [deployerIp]
 var sharedSecretNames = [
   'database-url'
   'core-signing-secret'
@@ -51,11 +64,26 @@ var backendEnv = useAzureSandbox
       { name: 'AZURE_SANDBOX_REGION', value: location }
       { name: 'AZURE_SANDBOX_IMAGE', value: azureSandboxImage }
       { name: 'AZURE_SANDBOX_SNAPSHOT_S3_BUCKET', value: bucket }
+      ...(privateNetwork ? [{ name: 'AZURE_SANDBOX_VNET_CONNECTION', value: sandboxGroup!.outputs.vnetConnectionName }] : [])
     ]
   : [
       { name: 'SPRITES_SNAPSHOT_S3_BUCKET', value: bucket }
       { name: 'SPRITES_TOKEN', secretRef: 'sprites-token' }
     ]
+
+var optionalEnv = concat(
+  useEgressProxy ? [{ name: 'EGRESS_PROXY_URL', value: 'http://${prefix}-egress.${internalEnvironment!.properties.defaultDomain}:48080' }] : [],
+  empty(modelBaseUrl) ? [] : [{ name: 'ANTHROPIC_BASE_URL', value: modelBaseUrl }]
+)
+
+module network 'network.bicep' = if (privateNetwork) {
+  name: 'network'
+  params: {
+    prefix: prefix
+    location: location
+    extraZones: usePrivateFoundry ? foundryZones : []
+  }
+}
 
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: '${prefix}-logs-${suffix}'
@@ -80,6 +108,13 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     enableRbacAuthorization: true
     enableSoftDelete: true
     softDeleteRetentionInDays: 7
+    networkAcls: privateNetwork
+      ? {
+          defaultAction: 'Deny'
+          bypass: 'AzureServices'
+          ipRules: map(deployerIpRules, ip => { value: ip })
+        }
+      : null
   }
 }
 
@@ -106,8 +141,17 @@ resource vaultWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
   name: registryName
   location: location
-  sku: { name: 'Basic' }
-  properties: { adminUserEnabled: false }
+  sku: { name: privateNetwork ? 'Premium' : 'Basic' }
+  properties: {
+    adminUserEnabled: false
+    networkRuleBypassOptions: 'AzureServices'
+    networkRuleSet: privateNetwork
+      ? {
+          defaultAction: 'Deny'
+          ipRules: map(deployerIpRules, ip => { action: 'Allow', value: ip })
+        }
+      : null
+  }
 }
 
 resource registryPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
@@ -128,6 +172,7 @@ module sandboxGroup 'sandbox-group.bicep' = if (useAzureSandbox) {
     identityId: identity.id
     identityPrincipalId: identity.properties.principalId
     deployerObjectId: deployerObjectId
+    subnetId: privateNetwork ? network!.outputs.sandboxesSubnetId : ''
   }
 }
 
@@ -142,7 +187,7 @@ resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
     storage: { storageSizeGB: 32, autoGrow: 'Enabled' }
     backup: { backupRetentionDays: 7, geoRedundantBackup: 'Disabled' }
     highAvailability: { mode: 'Disabled' }
-    network: { publicNetworkAccess: 'Enabled' }
+    network: { publicNetworkAccess: privateNetwork ? 'Disabled' : 'Enabled' }
   }
 }
 
@@ -155,7 +200,7 @@ resource postgresExtensions 'Microsoft.DBforPostgreSQL/flexibleServers/configura
   }
 }
 
-resource postgresAzureAccess 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = {
+resource postgresAzureAccess 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = if (!privateNetwork) {
   parent: postgres
   name: 'allow-azure-services'
   dependsOn: [postgresExtensions]
@@ -165,7 +210,7 @@ resource postgresAzureAccess 'Microsoft.DBforPostgreSQL/flexibleServers/firewall
 resource database 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2024-08-01' = {
   parent: postgres
   name: 'qm'
-  dependsOn: [postgresAzureAccess]
+  dependsOn: [postgresExtensions, postgresAzureAccess]
 }
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
@@ -177,6 +222,7 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     minimumTlsVersion: 'TLS1_2'
     allowBlobPublicAccess: false
     supportsHttpsTrafficOnly: true
+    publicNetworkAccess: privateNetwork ? 'Disabled' : 'Enabled'
   }
 }
 
@@ -201,6 +247,93 @@ resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
         sharedKey: logs.listKeys().primarySharedKey
       }
     }
+    workloadProfiles: privateNetwork ? [{ name: 'Consumption', workloadProfileType: 'Consumption' }] : null
+    vnetConfiguration: privateNetwork ? { infrastructureSubnetId: network!.outputs.appsSubnetId, internal: false } : null
+  }
+}
+
+resource internalEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = if (useEgressProxy) {
+  name: '${prefix}-internal-${suffix}'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logs.properties.customerId
+        sharedKey: logs.listKeys().primarySharedKey
+      }
+    }
+    workloadProfiles: [{ name: 'Consumption', workloadProfileType: 'Consumption' }]
+    vnetConfiguration: { infrastructureSubnetId: network!.outputs.internalSubnetId, internal: true }
+  }
+}
+
+module internalDns 'internal-dns.bicep' = if (useEgressProxy) {
+  name: 'internal-dns'
+  params: {
+    domain: internalEnvironment!.properties.defaultDomain
+    staticIp: internalEnvironment!.properties.staticIp
+    vnetId: network!.outputs.vnetId
+  }
+}
+
+var privateEndpoints = concat(
+  [
+    { name: 'vault', targetId: vault.id, groupId: 'vault', zones: ['privatelink.vaultcore.azure.net'] }
+    { name: 'blob', targetId: storage.id, groupId: 'blob', zones: ['privatelink.blob.${az.environment().suffixes.storage}'] }
+    { name: 'registry', targetId: registry.id, groupId: 'registry', zones: ['privatelink.azurecr.io'] }
+    { name: 'postgres', targetId: postgres.id, groupId: 'postgresqlServer', zones: ['privatelink.postgres.database.azure.com'] }
+  ],
+  usePrivateFoundry ? [{ name: 'foundry', targetId: foundryAccountId, groupId: 'account', zones: foundryZones }] : []
+)
+
+module endpoints 'private-endpoint.bicep' = [for pe in (privateNetwork ? privateEndpoints : []): {
+  name: 'pe-${pe.name}'
+  params: {
+    name: '${prefix}-pe-${pe.name}'
+    location: location
+    subnetId: network!.outputs.endpointsSubnetId
+    targetId: pe.targetId
+    groupId: pe.groupId
+    zoneIds: map(pe.zones, zone => resourceId('Microsoft.Network/privateDnsZones', zone))
+  }
+}]
+
+resource egressProxy 'Microsoft.App/containerApps@2024-03-01' = if (deployApps && useEgressProxy) {
+  name: '${prefix}-egress'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [vaultReader, registryPull, endpoints, internalDns]
+  properties: {
+    managedEnvironmentId: internalEnvironment.id
+    configuration: {
+      ingress: { external: true, transport: 'tcp', targetPort: 48080, exposedPort: 48080 }
+      registries: [{ server: registry.properties.loginServer, identity: identity.id }]
+      secrets: [for name in ['database-url', 'capability-secret']: {
+        name: name
+        keyVaultUrl: '${vault.properties.vaultUri}secrets/${name}'
+        identity: identity.id
+      }]
+    }
+    template: {
+      containers: [
+        {
+          name: 'egress'
+          image: egressProxyImage
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: [
+            { name: 'NODE_ENV', value: 'production' }
+            { name: 'ORG_ID', value: orgId }
+            { name: 'DATABASE_URL', secretRef: 'database-url' }
+            { name: 'CAPABILITY_SECRET', secretRef: 'capability-secret' }
+          ]
+        }
+      ]
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
   }
 }
 
@@ -211,7 +344,7 @@ resource s3proxy 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
     type: 'UserAssigned'
     userAssignedIdentities: { '${identity.id}': {} }
   }
-  dependsOn: [vaultReader]
+  dependsOn: [vaultReader, endpoints]
   properties: {
     managedEnvironmentId: environment.id
     configuration: {
@@ -256,7 +389,7 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
     type: 'UserAssigned'
     userAssignedIdentities: { '${identity.id}': {} }
   }
-  dependsOn: [vaultReader, registryPull, sandboxGroup, postgresExtensions, database, container]
+  dependsOn: [vaultReader, registryPull, postgresExtensions, database, container, endpoints, egressProxy]
   properties: {
     managedEnvironmentId: environment.id
     configuration: {
@@ -280,7 +413,7 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
           name: 'core'
           image: coreImage
           resources: { cpu: json('2'), memory: '4Gi' }
-          env: concat(backendEnv, [
+          env: concat(backendEnv, optionalEnv, [
             { name: 'PORT', value: '8080' }
             { name: 'PUBLIC_PORT', value: '8000' }
             { name: 'NODE_ENV', value: 'production' }

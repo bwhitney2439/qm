@@ -171,6 +171,69 @@ pilot, check whether the company wants Claude through its Azure agreement (Micro
 Foundry) and whether QM's model gateway (`docs/model-gateway.md`) can point at it. This
 is a procurement question more than a code question.
 
+Claude on Foundry speaks the Anthropic Messages API at
+`https://<resource>.services.ai.azure.com/anthropic`, with the key in `x-api-key`. QM
+already reads `ANTHROPIC_BASE_URL`, so the template's `modelBaseUrl` parameter is the
+whole switch: set it, and put the Foundry key in the `anthropic-api-key` secret. Leave it
+empty for Anthropic's own API. Limits to check on the work subscription:
+
+- Foundry's Claude models need a pay-as-you-go or enterprise agreement. Free trial and
+  credit subscriptions can't deploy them, and Marketplace billing does not use credits.
+- Regions: East US 2 and Sweden Central only (preview).
+- The `model` field is the deployment name. Name each deployment after its model.
+- Pass `foundryAccountId` (the Foundry resource ID) to reach it through a private
+  endpoint. The docs don't say Claude traffic uses it; test that.
+
+No API Management gateway for the pilot. Its Anthropic support needs the v2 tiers, and
+Foundry already gives keys, quotas and logs.
+
+## Private network
+
+`privateNetwork=true` (the default) puts every part except sign-in and file transfer
+on one VNet (`10.40.0.0/16`):
+
+| Subnet      | Size | Holds                                                                     |
+| ----------- | ---- | ------------------------------------------------------------------------- |
+| `apps`      | /23  | Environment for core and s3proxy. Public ingress, workload profiles       |
+| `internal`  | /23  | Internal-only environment for the egress proxy                            |
+| `sandboxes` | /23  | The sandbox group's VNet connection. Agent computers join it              |
+| `endpoints` | /24  | Private endpoints: Key Vault, Blob, ACR, Postgres, and Foundry when given |
+
+- **Stays public:** core (behind Entra sign-in) and s3proxy (behind S3 signatures). The
+  browser must reach both: core for the UI, s3proxy for presigned uploads.
+- **Goes private:** Postgres, Blob and the registry turn public access off, or allow only
+  `deployerIp`. Key Vault denies all but `deployerIp` and trusted Azure services, so the
+  deploy machine can still write secrets and push images.
+- **ACR Premium.** Private endpoints need it (about $50 a month, against $5 for Basic).
+- **DNS.** Private DNS zones for each endpoint, linked to the VNet. The internal
+  environment gets a wildcard zone pointing at its static IP.
+- **Agent computers.** `AZURE_SANDBOX_VNET_CONNECTION` names the group's VNet connection
+  (`private`). QM sends it on every create. A computer can't move networks later, so
+  computers made before the switch stay off the VNet.
+- **Egress proxy.** Pass `egressProxyImage` (`deploy/egress-proxy/Dockerfile`, built for
+  `linux/amd64`). It runs in the internal environment with TCP ingress on 48080, and core
+  gets `EGRESS_PROXY_URL=http://qm-egress.<internal domain>:48080`. QM then creates
+  computers that may reach only that host. The proxy writes audit rows straight to
+  Postgres.
+
+Not proven yet (needs a live run):
+
+1. Sandbox egress rules still apply to VNet traffic, and the proxy host passes them.
+   The docs say the VNet "does not change the egress proxy posture".
+2. A CONNECT to a plain-HTTP proxy on port 48080 passes through the sandbox's own
+   egress layer. TLS to the real destination stays end to end, but the proxy token
+   crosses the VNet in clear text.
+3. The proxy can't add its metadata firewall: Container Apps gives no `NET_ADMIN`. Its
+   Envoy rules still deny metadata addresses. It denies private addresses only when the
+   egress policy sets `denyPrivateNetworks`. Set it, or agents can reach the private
+   endpoints (Postgres, Key Vault) through the proxy.
+4. Disk image import pulls from a registry that denies public access (trusted Azure
+   services bypass).
+5. Container Apps reads Key Vault secrets through the private endpoint.
+
+Cost on top of the public layout: about $50 a month for ACR Premium and $7 a month per
+private endpoint (4 or 5). The environments add no fixed fee on the Consumption profile.
+
 ## Risks
 
 1. **Postgres REVOKE** (see above). Low risk, one test.
@@ -257,9 +320,8 @@ who is not allowed in.
 Still open:
 
 - An imported disk image auto-deletes after 30 days by default. Set its lifecycle before a pilot.
-- A computer whose first start fails stays running until Azure's idle stop. QM has no
-  sweep for the `azure` backend yet, so these leak until it is built.
-- No egress proxy: sandboxes ran with open egress.
+- Fixed since: the deep-idle sweep now deletes computers left by failed first starts.
+- No egress proxy in this run: sandboxes ran with open egress. See Private network.
 - File upload through s3proxy (presigned multipart) was not tested. s3proxy does not
   support bucket lifecycle rules; QM falls back to its sweep.
 - The Postgres `REVOKE` risk did not show: migrations ran.
