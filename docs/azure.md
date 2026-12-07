@@ -216,20 +216,18 @@ on one VNet (`10.40.0.0/16`):
   computers that may reach only that host. The proxy writes audit rows straight to
   Postgres.
 
-Not proven yet (needs a live run):
+Proven on 7 December 2026 (see "Private network test"): egress rules apply to VNet
+traffic, disk image import from the locked registry, Key Vault secrets through the
+private endpoint. Still open:
 
-1. Sandbox egress rules still apply to VNet traffic, and the proxy host passes them.
-   The docs say the VNet "does not change the egress proxy posture".
-2. A CONNECT to a plain-HTTP proxy on port 48080 passes through the sandbox's own
+1. A CONNECT to a plain-HTTP proxy on port 48080 passes through the sandbox's own
    egress layer. TLS to the real destination stays end to end, but the proxy token
-   crosses the VNet in clear text.
-3. The proxy can't add its metadata firewall: Container Apps gives no `NET_ADMIN`. Its
+   crosses the VNet in clear text. Not tested: the trial subscription allows one
+   Container Apps environment per region.
+2. The proxy can't add its metadata firewall: Container Apps gives no `NET_ADMIN`. Its
    Envoy rules still deny metadata addresses. It denies private addresses only when the
    egress policy sets `denyPrivateNetworks`. Set it, or agents can reach the private
    endpoints (Postgres, Key Vault) through the proxy.
-4. Disk image import pulls from a registry that denies public access (trusted Azure
-   services bypass).
-5. Container Apps reads Key Vault secrets through the private endpoint.
 
 Cost on top of the public layout: about $50 a month for ACR Premium and $7 a month per
 private endpoint (4 or 5). The environments add no fixed fee on the Consumption profile.
@@ -330,6 +328,30 @@ Still open:
 - An imported disk image auto-deletes after 30 days by default. `deploy.sh` now turns that off.
 - Fixed since: the deep-idle sweep now deletes computers left by failed first starts.
 - No egress proxy in this run: sandboxes ran with open egress. See Private network.
-- File upload through s3proxy (presigned multipart) was not tested. s3proxy does not
-  support bucket lifecycle rules; QM falls back to its sweep.
+- s3proxy does not support bucket lifecycle rules; QM falls back to its sweep.
 - The Postgres `REVOKE` risk did not show: migrations ran.
+
+## Private network test (7 December 2026)
+
+One run of `deploy.sh` with `PRIVATE_NETWORK=true` and `EGRESS_PROXY=false` into a new
+resource group in UK South. The trial subscription allows one Container Apps environment
+per region, so the egress proxy (a second environment) was left out.
+
+| Check                                               | Result                                                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Both Bicep passes, private endpoints and DNS        | Passed                                                                                                         |
+| Key Vault and registry writes from `deployerIp`     | Passed                                                                                                         |
+| Agent image import from the locked registry         | Passed, ready at once; auto-delete off                                                                         |
+| Container Apps reads Key Vault through the endpoint | Passed (apps started)                                                                                          |
+| Core reaches Postgres and Blob privately            | Passed (migrations, web UI upload)                                                                             |
+| Computer joins the VNet                             | Passed: Postgres and Key Vault names resolve to `10.40.6.x`                                                    |
+| Egress rules apply to VNet traffic                  | Passed: deny-default computer got refused/403 for Postgres, Key Vault and Google; 200 for the one allowed host |
+| Entra sign-in (assigned test user)                  | Passed                                                                                                         |
+| Agent turn runs a command on the computer           | Passed                                                                                                         |
+| File upload through s3proxy, agent reads the file   | Passed                                                                                                         |
+
+Fixes found: the sandbox group's VNet connection needs a `location`. `deploy.sh` got the
+`EGRESS_PROXY` switch for subscriptions with one environment per region.
+
+On the work subscription, check the Container Apps environment quota (`Microsoft.App`
+usages, `ManagedEnvironmentCount`) before deploying with the egress proxy.
