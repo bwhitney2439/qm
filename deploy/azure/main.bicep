@@ -24,6 +24,7 @@ param deployerIp string = ''
 param egressProxyImage string = ''
 param modelBaseUrl string = ''
 param foundryAccountId string = ''
+param adminEmail string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var bucket = 'qm-data'
@@ -40,6 +41,7 @@ var foundryZones = [
 ]
 var usePrivateFoundry = privateNetwork && !empty(foundryAccountId)
 var deployerIpRules = empty(deployerIp) ? [] : [deployerIp]
+var egressSecretNames = ['database-url', 'capability-secret']
 var sharedSecretNames = [
   'database-url'
   'core-signing-secret'
@@ -73,7 +75,8 @@ var backendEnv = useAzureSandbox
 
 var optionalEnv = concat(
   useEgressProxy ? [{ name: 'EGRESS_PROXY_URL', value: 'http://${prefix}-egress.${internalEnvironment!.properties.defaultDomain}:48080' }] : [],
-  empty(modelBaseUrl) ? [] : [{ name: 'ANTHROPIC_BASE_URL', value: modelBaseUrl }]
+  empty(modelBaseUrl) ? [] : [{ name: 'ANTHROPIC_BASE_URL', value: modelBaseUrl }],
+  empty(adminEmail) ? [] : [{ name: 'ADMIN_GRANTS', value: '${adminEmail}:org_admin' }]
 )
 
 module network 'network.bicep' = if (privateNetwork) {
@@ -125,6 +128,36 @@ resource vaultReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     principalId: identity.properties.principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUser)
+  }
+}
+
+resource egressIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (useEgressProxy) {
+  name: '${prefix}-egress-${suffix}'
+  location: location
+}
+
+resource egressSecrets 'Microsoft.KeyVault/vaults/secrets@2023-07-01' existing = [for name in egressSecretNames: {
+  parent: vault
+  name: name
+}]
+
+resource egressSecretReaders 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (name, i) in egressSecretNames: if (deployApps && useEgressProxy) {
+  name: guid(vault.id, name, '${prefix}-egress', keyVaultSecretsUser)
+  scope: egressSecrets[i]
+  properties: {
+    principalId: egressIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUser)
+  }
+}]
+
+resource egressRegistryPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (useEgressProxy) {
+  name: guid(registry.id, '${prefix}-egress', acrPull)
+  scope: registry
+  properties: {
+    principalId: egressIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
   }
 }
 
@@ -304,18 +337,18 @@ resource egressProxy 'Microsoft.App/containerApps@2024-03-01' = if (deployApps &
   location: location
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: { '${identity.id}': {} }
+    userAssignedIdentities: { '${egressIdentity.id}': {} }
   }
-  dependsOn: [vaultReader, registryPull, endpoints, internalDns]
+  dependsOn: [egressSecretReaders, egressRegistryPull, endpoints, internalDns]
   properties: {
     managedEnvironmentId: internalEnvironment.id
     configuration: {
       ingress: { external: true, transport: 'tcp', targetPort: 48080, exposedPort: 48080 }
-      registries: [{ server: registry.properties.loginServer, identity: identity.id }]
-      secrets: [for name in ['database-url', 'capability-secret']: {
+      registries: [{ server: registry.properties.loginServer, identity: egressIdentity.id }]
+      secrets: [for name in egressSecretNames: {
         name: name
         keyVaultUrl: '${vault.properties.vaultUri}secrets/${name}'
-        identity: identity.id
+        identity: egressIdentity.id
       }]
     }
     template: {
@@ -420,6 +453,7 @@ resource core 'Microsoft.App/containerApps@2024-03-01' = if (deployApps) {
             { name: 'DATA_DIR', value: '/data' }
             { name: 'ORG_ID', value: orgId }
             { name: 'PUBLIC_WEB_URL', value: publicWebUrl }
+            { name: 'PUBLIC_API_URL', value: publicWebUrl }
             { name: 'REQUIRE_SIGNED_PORTAL_IDENTITY', value: '1' }
             { name: 'SANDBOX_BACKEND', value: sandboxBackend }
             { name: 'MODEL_PROVIDER', value: 'anthropic' }

@@ -214,7 +214,9 @@ on one VNet (`10.40.0.0/16`):
   `linux/amd64`). It runs in the internal environment with TCP ingress on 48080, and core
   gets `EGRESS_PROXY_URL=http://qm-egress.<internal domain>:48080`. QM then creates
   computers that may reach only that host. The proxy writes audit rows straight to
-  Postgres.
+  Postgres. It has its own identity, which can read only `database-url` and
+  `capability-secret`. `database-url` is still the admin login; a narrower database role
+  for audit rows is a follow-up.
 
 Proven on 7 December 2026 (see "Private network test"): egress rules apply to VNet
 traffic, disk image import from the locked registry, Key Vault secrets through the
@@ -259,7 +261,8 @@ RG=qm-pilot LOCATION=uksouth ORG_ID=qm-pilot deploy/azure/deploy.sh
 Optional settings: `PREFIX` (default `qm`), `PRIVATE_NETWORK` (default `true`),
 `EGRESS_PROXY` (default: same as `PRIVATE_NETWORK`; it needs a second Container Apps
 environment, and trial subscriptions allow one per region),
-`MODEL_BASE_URL` and `FOUNDRY_ACCOUNT_ID` for Claude on Foundry, `ALLOWED_EMAIL_DOMAIN`
+`MODEL_BASE_URL` and `FOUNDRY_ACCOUNT_ID` for Claude on Foundry, `ADMIN_EMAIL` (the first
+org admin; sign in with this account to reach the admin console), `ALLOWED_EMAIL_DOMAIN`
 (default: the tenant's default domain), `APP_NAME`, and `ANTHROPIC_API_KEY` to skip the
 prompt. It is safe to run again; it keeps existing secrets and the Postgres password.
 

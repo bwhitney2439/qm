@@ -59,7 +59,7 @@ params=(
   prefix="$PREFIX" orgId="$ORG_ID" entraTenantId="$tenant" entraClientId="$app_id"
   allowedEmailDomain="$domain" postgresAdminPassword="$pg_password" deployerObjectId="$me"
   privateNetwork="$PRIVATE_NETWORK" deployerIp="$deployer_ip"
-  modelBaseUrl="$MODEL_BASE_URL" foundryAccountId="$FOUNDRY_ACCOUNT_ID"
+  modelBaseUrl="$MODEL_BASE_URL" foundryAccountId="$FOUNDRY_ACCOUNT_ID" adminEmail="${ADMIN_EMAIL:-}"
 )
 deploy() {
   az deployment group create -g "$RG" -n "qm-$1" -f "$here/main.bicep" -p "${params[@]}" "${@:2}" \
