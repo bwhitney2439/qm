@@ -268,7 +268,10 @@ environment, and trial subscriptions allow one per region),
 `MODEL_BASE_URL` and `FOUNDRY_ACCOUNT_ID` for Claude on Foundry, `ADMIN_EMAIL` (the first
 org admin; sign in with this account to reach the admin console), `ALLOWED_EMAIL_DOMAIN`
 (default: the tenant's default domain), `APP_NAME`, and `ANTHROPIC_API_KEY` to skip the
-prompt. It is safe to run again; it keeps existing secrets and the Postgres password.
+prompt. `SLACK=true` connects a Slack app in Socket Mode; the script asks for its bot and app
+tokens. `AZURE_DEVOPS_ORG=<org>` adds a shared `azure-devops` broker credential for
+`dev.azure.com/<org>`; the script asks for a personal access token (Work Items and Code,
+read and write). Agents never see either. It is safe to run again; it keeps existing secrets and the Postgres password.
 
 What it does:
 

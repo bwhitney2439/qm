@@ -25,6 +25,8 @@ param egressProxyImage string = ''
 param modelBaseUrl string = ''
 param foundryAccountId string = ''
 param adminEmail string = ''
+param slack bool = false
+param azureDevOpsOrg string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 var bucket = 'qm-data'
@@ -56,7 +58,20 @@ var sharedSecretNames = [
   's3-access-key-id'
   's3-secret-access-key'
 ]
-var coreSecretNames = useAzureSandbox ? sharedSecretNames : concat(sharedSecretNames, ['sprites-token'])
+var integrationSecretNames = concat(
+  slack ? ['slack-bot-token', 'slack-app-token'] : [],
+  empty(azureDevOpsOrg) ? [] : ['azure-devops-auth']
+)
+var coreSecretNames = concat(sharedSecretNames, integrationSecretNames, useAzureSandbox ? [] : ['sprites-token'])
+var azureDevOpsCredential = {
+  slug: 'azure-devops'
+  displayName: 'Azure DevOps'
+  host: 'dev.azure.com'
+  secretEnv: 'AZURE_DEVOPS_AUTH'
+  injection: { header: 'Authorization', scheme: 'Basic' }
+  allowedMethods: ['GET', 'POST', 'PATCH']
+  allowedPathPrefixes: ['/${azureDevOpsOrg}/']
+}
 var backendEnv = useAzureSandbox
   ? [
       { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
@@ -76,7 +91,19 @@ var backendEnv = useAzureSandbox
 var optionalEnv = concat(
   useEgressProxy ? [{ name: 'EGRESS_PROXY_URL', value: 'http://${prefix}-egress.${internalEnvironment!.properties.defaultDomain}:48080' }] : [],
   empty(modelBaseUrl) ? [] : [{ name: 'ANTHROPIC_BASE_URL', value: modelBaseUrl }],
-  empty(adminEmail) ? [] : [{ name: 'ADMIN_GRANTS', value: '${adminEmail}:org_admin' }]
+  empty(adminEmail) ? [] : [{ name: 'ADMIN_GRANTS', value: '${adminEmail}:org_admin' }],
+  slack
+    ? [
+        { name: 'SLACK_BOT_TOKEN', secretRef: 'slack-bot-token' }
+        { name: 'SLACK_APP_TOKEN', secretRef: 'slack-app-token' }
+      ]
+    : [],
+  empty(azureDevOpsOrg)
+    ? []
+    : [
+        { name: 'AZURE_DEVOPS_AUTH', secretRef: 'azure-devops-auth' }
+        { name: 'BROKER_CREDENTIALS', value: string([azureDevOpsCredential]) }
+      ]
 )
 
 module network 'network.bicep' = if (privateNetwork) {

@@ -60,6 +60,7 @@ params=(
   allowedEmailDomain="$domain" postgresAdminPassword="$pg_password" deployerObjectId="$me"
   privateNetwork="$PRIVATE_NETWORK" deployerIp="$deployer_ip"
   modelBaseUrl="$MODEL_BASE_URL" foundryAccountId="$FOUNDRY_ACCOUNT_ID" adminEmail="${ADMIN_EMAIL:-}"
+  slack="${SLACK:-false}" azureDevOpsOrg="${AZURE_DEVOPS_ORG:-}"
 )
 deploy() {
   az deployment group create -g "$RG" -n "qm-$1" -f "$here/main.bicep" -p "${params[@]}" "${@:2}" \
@@ -91,6 +92,20 @@ have oidc-client-secret ||
 if ! have anthropic-api-key; then
   if [ -z "${ANTHROPIC_API_KEY:-}" ]; then read -rsp "Model API key (Anthropic or Foundry): " ANTHROPIC_API_KEY && echo; fi
   put anthropic-api-key "$ANTHROPIC_API_KEY"
+fi
+ask_secret() {
+  local value
+  have "$1" && return
+  read -rsp "$2: " value && echo
+  put "$1" "$value"
+}
+if [ "${SLACK:-false}" = true ]; then
+  ask_secret slack-bot-token "Slack bot token (xoxb-...)"
+  ask_secret slack-app-token "Slack app token (xapp-...)"
+fi
+if [ -n "${AZURE_DEVOPS_ORG:-}" ] && ! have azure-devops-auth; then
+  read -rsp "Azure DevOps personal access token: " ado_pat && echo
+  put azure-devops-auth "$(printf ':%s' "$ado_pat" | base64 | tr -d '\n')"
 fi
 
 step "Build and push images ($tag)"
