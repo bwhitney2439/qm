@@ -218,18 +218,22 @@ on one VNet (`10.40.0.0/16`):
   `capability-secret`. `database-url` is still the admin login; a narrower database role
   for audit rows is a follow-up.
 
-Proven on 7 December 2026 (see "Private network test"): egress rules apply to VNet
-traffic, disk image import from the locked registry, Key Vault secrets through the
-private endpoint. Still open:
+Proven on 7 December 2026 (see "Private network test" and "Egress proxy test"): egress
+rules apply to VNet traffic, disk image import from the locked registry, Key Vault secrets
+through the private endpoint, and the egress proxy end to end. Notes:
 
-1. A CONNECT to a plain-HTTP proxy on port 48080 passes through the sandbox's own
-   egress layer. TLS to the real destination stays end to end, but the proxy token
-   crosses the VNet in clear text. Not tested: the trial subscription allows one
-   Container Apps environment per region.
-2. The proxy can't add its metadata firewall: Container Apps gives no `NET_ADMIN`. Its
-   Envoy rules still deny metadata addresses. It denies private addresses only when the
-   egress policy sets `denyPrivateNetworks`. Set it, or agents can reach the private
+1. **Raw TCP rule.** The sandbox's own egress layer passes only web traffic (80/443) to an
+   allowed host. QM now also adds a TCP rule for the proxy's IP and port to each
+   computer, so a CONNECT on 48080 reaches the proxy. The proxy token crosses the VNet in
+   clear text; TLS to the real destination stays end to end.
+2. **Container Apps HTTPS ingress can't carry a forward proxy.** It answers `CONNECT`
+   and absolute-form requests with 404. The proxy needs TCP ingress.
+3. **Private addresses.** The proxy denies private addresses under the default `auto`
+   security posture (`denyPrivateNetworks`). The `strict` posture turns that off and
+   relies on per-call approval instead. Keep `auto`, or agents can reach the private
    endpoints (Postgres, Key Vault) through the proxy.
+4. The proxy can't add its iptables metadata firewall: Container Apps gives no
+   `NET_ADMIN`. Its Envoy rules and policy still deny metadata addresses (tested).
 
 Cost on top of the public layout: about $50 a month for ACR Premium and $7 a month per
 private endpoint (4 or 5). The environments add no fixed fee on the Consumption profile.
@@ -358,3 +362,26 @@ Fixes found: the sandbox group's VNet connection needs a `location`. `deploy.sh`
 
 On the work subscription, check the Container Apps environment quota (`Microsoft.App`
 usages, `ManagedEnvironmentCount`) before deploying with the egress proxy.
+
+## Egress proxy test (7 December 2026)
+
+Same template, with the proxy placed in the one environment the trial allows: TCP ingress
+on 48080, public, token-checked. Test-only: the template puts it in an internal
+environment. The agent ran six checks through QM:
+
+| Check                                    | Result                         |
+| ---------------------------------------- | ------------------------------ |
+| Public HTTPS through the proxy           | 200                            |
+| `git ls-remote` on GitHub through it     | Worked                         |
+| Private Postgres name through the proxy  | 403 from the proxy             |
+| Private Key Vault name through the proxy | 403 from the proxy             |
+| Metadata address `169.254.169.254`       | 403                            |
+| Direct, skipping the proxy               | Timed out (Azure egress layer) |
+| Request with no token, from outside      | 407 from the proxy             |
+
+The first run failed: every connection to port 48080 was refused. The fix is the raw TCP
+rule in each computer's egress policy (note 1 under "Private network"). Computers made
+before the fix keep their old policy until they are deleted and rebuilt from a snapshot.
+
+Also in this run: `PUBLIC_API_URL` set (agent computers can call core), `ADMIN_EMAIL` gave
+the test user the admin console.
