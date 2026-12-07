@@ -133,7 +133,7 @@ test("a new computer is created from the image with the egress proxy and Azure's
   const handle = await sandbox.provision(scope);
   assert.equal(handle.coldStart, true);
   const [created] = [...boxes.values()];
-  assert.deepEqual(created!.request.egressAllowHosts, ["proxy.example.com"]);
+  assert.deepEqual(created!.request.egressProxy, { host: "proxy.example.com", port: 443 });
   assert.equal(created!.request.suspendAfterIdleSec, 3600);
   const r = await sandbox.run(handle, "echo out; echo err >&2; exit 3");
   assert.deepEqual([r.code, r.stdout.trim(), r.stderr.trim(), r.timedOut], [3, "out", "err", false]);

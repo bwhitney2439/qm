@@ -101,7 +101,11 @@ export function createAzureSandbox(opts: AzureSandboxOptions): Sandbox {
   const nameFor = (scope: string): string => sandboxScopeName(prefix, scope);
   const defaultTimeoutSec = Math.min(opts.defaultTimeoutSec ?? EXEC_CAP_SEC, EXEC_CAP_SEC);
   const snapshotIntervalMs = opts.snapshotIntervalMs ?? SNAPSHOT_INTERVAL_MS;
-  const egressAllowHosts = opts.egressProxyUrl ? [new URL(opts.egressProxyUrl).hostname] : undefined;
+  const proxyUrl = opts.egressProxyUrl ? new URL(opts.egressProxyUrl) : undefined;
+  const egressProxy = proxyUrl && {
+    host: proxyUrl.hostname,
+    port: Number(proxyUrl.port) || (proxyUrl.protocol === "https:" ? 443 : 80),
+  };
   const ensured = new Set<string>();
   const sandboxIds = new Map<string, string>();
 
@@ -222,7 +226,7 @@ export function createAzureSandbox(opts: AzureSandboxOptions): Sandbox {
       source,
       ...(opts.memoryGib ? { memoryGib: opts.memoryGib } : {}),
       labels: { "qm-prefix": prefix, "qm-name": name },
-      ...(egressAllowHosts ? { egressAllowHosts } : {}),
+      ...(egressProxy ? { egressProxy } : {}),
       suspendAfterIdleSec: opts.keepWarmSec,
     });
     await store.merge(name, { sandboxId: info.id });

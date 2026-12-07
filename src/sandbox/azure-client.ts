@@ -1,3 +1,4 @@
+import { lookup } from "node:dns/promises";
 import { DefaultAzureCredential, type TokenCredential } from "@azure/identity";
 import { fetchWithRetry } from "../util/async.ts";
 
@@ -27,7 +28,7 @@ export interface AzureCreateRequest {
   source: AzureSandboxSource;
   memoryGib?: number;
   labels: Record<string, string>;
-  egressAllowHosts?: readonly string[];
+  egressProxy?: { host: string; port: number };
   suspendAfterIdleSec: number;
 }
 
@@ -154,13 +155,18 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
 
   const resourcesFor = (memoryGib: number) => ({ cpu: `${memoryGib * 500}m`, memory: `${memoryGib * 1024}Mi` });
 
-  const egressPolicy = (hosts: readonly string[]) => ({
+  const egressPolicy = async ({ host, port }: { host: string; port: number }) => ({
     defaultAction: "Deny",
-    rules: hosts.map((host, index) => ({
-      name: `qm-egress-${index}`,
-      match: { host },
-      action: { type: "Allow" },
-    })),
+    rules: [{ name: "qm-egress-proxy", match: { host }, action: { type: "Allow" } }],
+    transportRules: {
+      defaultAction: "Deny",
+      rules: (await lookup(host, { all: true, family: 4 })).map(({ address }) => ({
+        action: "Allow",
+        protocol: "Tcp",
+        destination: `${address}/32`,
+        port,
+      })),
+    },
   });
 
   return {
@@ -174,7 +180,7 @@ export function createAzureSandboxClient(opts: AzureSandboxClientOptions): Azure
           autoDeletePolicy: { enabled: false },
         },
         ...(fromSnapshot ? {} : { resources: resourcesFor(request.memoryGib ?? DEFAULT_MEMORY_GIB) }),
-        ...(request.egressAllowHosts ? { egressPolicy: egressPolicy(request.egressAllowHosts) } : {}),
+        ...(request.egressProxy ? { egressPolicy: await egressPolicy(request.egressProxy) } : {}),
         ...(opts.vnetConnection ? { vnetConnectionName: opts.vnetConnection } : {}),
       };
       const res = await call("create sandbox", "POST", "/sandboxes", { json: body, retry: "refused" });
